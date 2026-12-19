@@ -1,1 +1,1 @@
-tcp://awavf-13-105-117-211.run.pinggy-free.link:45337
+tcp://dozzr-13-105-117-211.run.pinggy-free.link:45213
