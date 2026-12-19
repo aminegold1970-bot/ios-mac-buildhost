@@ -1,1 +1,1 @@
-tcp://dozzr-13-105-117-211.run.pinggy-free.link:45213
+tcp://sucpy-13-105-117-142.run.pinggy-free.link:36339
