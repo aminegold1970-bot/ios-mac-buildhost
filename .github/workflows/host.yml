@@ -8,6 +8,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 360
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
       - name: Start SSH + tunnel
         shell: bash
         env:
