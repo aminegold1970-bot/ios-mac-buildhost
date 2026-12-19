@@ -1,1 +1,1 @@
-tcp://ngsoj-13-105-117-211.run.pinggy-free.link:38059
+tcp://fayww-13-105-117-210.run.pinggy-free.link:39729
