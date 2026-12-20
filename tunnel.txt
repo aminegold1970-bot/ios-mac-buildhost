@@ -1,1 +1,1 @@
-tcp://jypyx-13-105-117-192.run.pinggy-free.link:36117
+tcp://komdr-13-105-117-193.run.pinggy-free.link:43011
