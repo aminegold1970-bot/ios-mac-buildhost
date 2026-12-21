@@ -1,1 +1,1 @@
-tcp://sghzs-13-105-117-123.run.pinggy-free.link:44695
+tcp://acogo-13-105-117-123.run.pinggy-free.link:43825
