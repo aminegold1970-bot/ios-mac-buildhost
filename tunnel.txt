@@ -1,1 +1,1 @@
-tcp://olwdg-13-105-117-122.run.pinggy-free.link:36319
+tcp://wsgsa-13-105-117-123.run.pinggy-free.link:46777
