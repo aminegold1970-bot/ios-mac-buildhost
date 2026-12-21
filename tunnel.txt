@@ -1,1 +1,1 @@
-tcp://gyshu-13-105-117-123.run.pinggy-free.link:37197
+tcp://olwdg-13-105-117-122.run.pinggy-free.link:36319
