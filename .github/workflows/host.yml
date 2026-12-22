@@ -58,6 +58,8 @@ jobs:
           sleep 2
           nc -z -w 3 127.0.0.1 2222
           echo "sshd listening on 127.0.0.1:2222"
+          nohup /usr/bin/python3 tools/tunnel.py > /tmp/tunnel.log 2>&1 &
+          echo $! > "$HOME/tunnel.pid"
 
           mkdir -p "$HOME/moonlight-public"
           cd "$HOME/moonlight-public"
@@ -139,19 +141,6 @@ jobs:
           localPort = 2222
           remotePort = 22222
 
-          [[proxies]]
-          name = "test-http-48101"
-          type = "tcp"
-          localIP = "127.0.0.1"
-          localPort = 47989
-          remotePort = 48101
-
-          [[proxies]]
-          name = "test-rtsp-48102"
-          type = "tcp"
-          localIP = "127.0.0.1"
-          localPort = 48010
-          remotePort = 48102
           FRPC
           sed -i '' 's/^          //' frpc.toml
           cat > "$HOME/moonlight-public/supervise_frpc.sh" <<'SUP'
