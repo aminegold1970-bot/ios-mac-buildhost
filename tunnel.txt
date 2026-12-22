@@ -1,1 +1,1 @@
-tcp://akyqz-13-105-117-233.run.pinggy-free.link:45417
+tcp://poyaw-13-105-117-232.run.pinggy-free.link:40533
