@@ -10,7 +10,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Start SSH + tunnel
+      - name: Start SSH + FreeFrp
         shell: bash
         env:
           GH_REPO: ${{ github.repository }}
@@ -58,13 +58,129 @@ jobs:
           sleep 2
           nc -z -w 3 127.0.0.1 2222
           echo "sshd listening on 127.0.0.1:2222"
-          python3 tools/tunnel.py > "$HOME/tunnel.log" 2>&1 &
-          echo $! > "$HOME/tunnel.pid"
+
+          mkdir -p "$HOME/moonlight-public"
+          cd "$HOME/moonlight-public"
+          if [ ! -x frpc ]; then
+            curl -fL --retry 3 -o frpc.tar.gz https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_darwin_arm64.tar.gz
+            tar xzf frpc.tar.gz --strip-components=1 frp_0.68.0_darwin_arm64/frpc
+            chmod +x frpc
+            rm -f frpc.tar.gz
+          fi
+          cat > frpc.toml <<'FRPC'
+          serverAddr = "140.238.31.98"
+          serverPort = 8000
+          auth.method = "token"
+          auth.token = "public.freefrp.com"
+          log.to = "/tmp/frpc-public.log"
+          log.level = "debug"
+          transport.tcpMux = false
+
+          [[proxies]]
+          name = "sunshine-https"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 47984
+          remotePort = 47984
+
+          [[proxies]]
+          name = "sunshine-http"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 47989
+          remotePort = 47989
+
+          [[proxies]]
+          name = "sunshine-web"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 47990
+          remotePort = 47990
+
+          [[proxies]]
+          name = "sunshine-rtsp"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 48010
+          remotePort = 48010
+
+          [[proxies]]
+          name = "sunshine-video"
+          type = "udp"
+          localIP = "127.0.0.1"
+          localPort = 47998
+          remotePort = 47998
+
+          [[proxies]]
+          name = "sunshine-control"
+          type = "udp"
+          localIP = "127.0.0.1"
+          localPort = 47999
+          remotePort = 47999
+
+          [[proxies]]
+          name = "sunshine-audio"
+          type = "udp"
+          localIP = "127.0.0.1"
+          localPort = 48000
+          remotePort = 48000
+
+          [[proxies]]
+          name = "sunshine-mic"
+          type = "udp"
+          localIP = "127.0.0.1"
+          localPort = 48002
+          remotePort = 48002
+
+          [[proxies]]
+          name = "sunshine-ssh"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 2222
+          remotePort = 22222
+
+          [[proxies]]
+          name = "test-http-48101"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 47989
+          remotePort = 48101
+
+          [[proxies]]
+          name = "test-rtsp-48102"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 48010
+          remotePort = 48102
+          FRPC
+          sed -i '' 's/^          //' frpc.toml
+          nohup "$HOME/moonlight-public/frpc" -c "$HOME/moonlight-public/frpc.toml" > /tmp/frpc-stdout.log 2>&1 &
+          echo $! > "$HOME/frpc.pid"
+          sleep 3
+          echo "frpc started pid $(cat "$HOME/frpc.pid")"
+          tail -n 20 /tmp/frpc-public.log || true
+
+          mkdir -p "$HOME/sunshine-download"
+          cd "$HOME/sunshine-download"
+          curl -fL --retry 3 -o Sunshine-macOS-arm64.dmg https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg || true
+          if [ -f Sunshine-macOS-arm64.dmg ]; then
+            rm -rf /tmp/sunshine_mount
+            mkdir -p /tmp/sunshine_mount
+            hdiutil attach -nobrowse -noverify -mountpoint /tmp/sunshine_mount Sunshine-macOS-arm64.dmg || true
+            if [ -d /tmp/sunshine_mount/Sunshine.app ]; then
+              sudo rm -rf /Applications/Sunshine.app
+              sudo cp -R /tmp/sunshine_mount/Sunshine.app /Applications/
+              sudo xattr -dr com.apple.quarantine /Applications/Sunshine.app || true
+              echo "Sunshine installed"
+            fi
+            hdiutil detach /tmp/sunshine_mount -quiet || true
+          fi
+
           for i in $(seq 1 350); do
             sleep 60
-            if ! kill -0 $(cat "$HOME/tunnel.pid") 2>/dev/null; then
-              echo "tunnel worker died"
-              tail -n 40 "$HOME/tunnel.log" || true
+            if ! kill -0 $(cat "$HOME/frpc.pid") 2>/dev/null; then
+              echo "frpc died"
+              tail -n 60 /tmp/frpc-public.log || true
               exit 1
             fi
           done
