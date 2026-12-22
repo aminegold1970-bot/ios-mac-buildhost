@@ -1,1 +1,1 @@
-tcp://rdukt-13-105-117-198.run.pinggy-free.link:42439
+tcp://lhkgr-13-105-117-199.run.pinggy-free.link:40923
