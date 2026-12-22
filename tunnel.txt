@@ -1,1 +1,1 @@
-tcp://hpdmo-13-105-117-193.run.pinggy-free.link:41235
+tcp://hrjlc-13-105-117-192.run.pinggy-free.link:41777
