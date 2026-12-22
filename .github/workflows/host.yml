@@ -5,7 +5,7 @@ permissions:
   contents: write
 jobs:
   host:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
       - name: Checkout
@@ -63,9 +63,13 @@ jobs:
 
           mkdir -p "$HOME/moonlight-public"
           cd "$HOME/moonlight-public"
+          case "$(uname -m)" in
+            arm64) FRP_ARCH=arm64 ;;
+            *) FRP_ARCH=amd64 ;;
+          esac
           if [ ! -x frpc ]; then
-            curl -fL --retry 3 -o frpc.tar.gz https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_darwin_arm64.tar.gz
-            tar xzf frpc.tar.gz --strip-components=1 frp_0.68.0_darwin_arm64/frpc
+            curl -fL --retry 3 -o frpc.tar.gz "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_darwin_${FRP_ARCH}.tar.gz"
+            tar xzf frpc.tar.gz --strip-components=1 "frp_0.68.0_darwin_${FRP_ARCH}/frpc"
             chmod +x frpc
             rm -f frpc.tar.gz
           fi
@@ -160,8 +164,12 @@ jobs:
 
           mkdir -p "$HOME/sunshine-download"
           cd "$HOME/sunshine-download"
-          curl -fL --retry 3 -o Sunshine-macOS-arm64.dmg https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg || true
-          if [ -f Sunshine-macOS-arm64.dmg ]; then
+          case "$(uname -m)" in
+            arm64) SUNSHINE_DMG=Sunshine-macOS-arm64.dmg ;;
+            *) SUNSHINE_DMG=Sunshine-macOS-x86_64.dmg ;;
+          esac
+          curl -fL --retry 3 -o "$SUNSHINE_DMG" "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/$SUNSHINE_DMG" || true
+          if [ -f "$SUNSHINE_DMG" ]; then
             rm -rf /tmp/sunshine_mount
             mkdir -p /tmp/sunshine_mount
             hdiutil attach -nobrowse -noverify -mountpoint /tmp/sunshine_mount Sunshine-macOS-arm64.dmg || true
