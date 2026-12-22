@@ -1,0 +1,65 @@
+name: ssh15
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  host:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Start SSH + Pinggy
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PUBKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOrqlZwPmJf9+4nbUG8rf44bqXZCoUp2v4NoYsfJyPeb opencode-phone@buildhost'
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$PUBKEY" > "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+            sudo /usr/bin/ssh-keygen -q -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''
+          fi
+          sudo tee /etc/ssh/sshd_config_buildhost >/dev/null <<'SSHDCONF'
+          Port 2222
+          ListenAddress 127.0.0.1
+          AddressFamily inet
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          PidFile /var/run/sshd-buildhost.pid
+          PubkeyAuthentication yes
+          AuthorizedKeysFile .ssh/authorized_keys
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitEmptyPasswords no
+          UsePAM yes
+          PermitRootLogin no
+          AllowUsers runner
+          StrictModes yes
+          LoginGraceTime 30
+          ClientAliveInterval 30
+          ClientAliveCountMax 3
+          TCPKeepAlive yes
+          MaxStartups 10:30:60
+          AllowAgentForwarding no
+          AllowTcpForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          SSHDCONF
+          sudo chown root:wheel /etc/ssh/sshd_config_buildhost
+          sudo chmod 600 /etc/ssh/sshd_config_buildhost
+          sudo /usr/sbin/sshd -t -f /etc/ssh/sshd_config_buildhost
+          sudo rm -f /var/run/sshd-buildhost.pid
+          sudo /usr/sbin/sshd -f /etc/ssh/sshd_config_buildhost
+          sleep 2
+          nc -z -w 3 127.0.0.1 2222
+          echo "sshd listening on 127.0.0.1:2222"
+          nohup /usr/bin/python3 tools/tunnel.py > /tmp/tunnel.log 2>&1 &
+          echo $! > "$HOME/tunnel.pid"
+          sw_vers
+          uname -m
+          sleep 3600
