@@ -1,1 +1,1 @@
-tcp://tkpks-13-105-220-6.run.pinggy-free.link:34637
+tcp://tcnon-13-105-117-232.run.pinggy-free.link:41567
