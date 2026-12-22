@@ -74,7 +74,7 @@ jobs:
           auth.token = "public.freefrp.com"
           log.to = "/tmp/frpc-public.log"
           log.level = "debug"
-          transport.tcpMux = false
+          loginFailExit = false
 
           [[proxies]]
           name = "sunshine-https"
@@ -154,10 +154,19 @@ jobs:
           remotePort = 48102
           FRPC
           sed -i '' 's/^          //' frpc.toml
-          nohup "$HOME/moonlight-public/frpc" -c "$HOME/moonlight-public/frpc.toml" > /tmp/frpc-stdout.log 2>&1 &
+          cat > "$HOME/moonlight-public/supervise_frpc.sh" <<'SUP'
+          #!/bin/bash
+          while true; do
+            "$HOME/moonlight-public/frpc" -c "$HOME/moonlight-public/frpc.toml" >>/tmp/frpc-stdout.log 2>&1
+            rc=$?
+            echo "[supervisor] frpc exited rc=$rc at $(date -u); restarting in 3s" >>/tmp/frpc-supervisor.log
+            sleep 3
+          done
+          SUP
+          nohup bash "$HOME/moonlight-public/supervise_frpc.sh" >/tmp/frpc-supervisor.out 2>&1 &
           echo $! > "$HOME/frpc.pid"
-          sleep 3
-          echo "frpc started pid $(cat "$HOME/frpc.pid")"
+          sleep 4
+          echo "frpc supervisor pid $(cat "$HOME/frpc.pid")"
           tail -n 20 /tmp/frpc-public.log || true
 
           mkdir -p "$HOME/sunshine-download"
@@ -179,7 +188,8 @@ jobs:
           for i in $(seq 1 350); do
             sleep 60
             if ! kill -0 $(cat "$HOME/frpc.pid") 2>/dev/null; then
-              echo "frpc died"
+              echo "frpc supervisor died"
+              tail -n 60 /tmp/frpc-supervisor.log || true
               tail -n 60 /tmp/frpc-public.log || true
               exit 1
             fi
