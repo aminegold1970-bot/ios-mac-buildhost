@@ -5,7 +5,7 @@ permissions:
   contents: write
 jobs:
   host:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
       - name: Checkout
