@@ -14,6 +14,8 @@ Token protected (header X-Live-Token):
 """
 import json
 import os
+import re
+import signal
 import subprocess
 import threading
 import time
@@ -27,9 +29,17 @@ APP = "/Users/runner/gd/native2/build/simulator/DrunkenGoddess.app"
 RAW = "/tmp/live_raw.png"
 ROT = "/tmp/live_rot.png"
 VIEW = "/tmp/live_view.jpg"
+HLS_DIR = "/tmp/hls"
+FFMPEG = "/tmp/ffmpeg"
+SEG_SECS = 2.25
+HLS_WINDOW = 10
 
 LOCK = threading.Lock()
 FRAME = {"jpeg": None}
+VIDEO_LOCK = threading.Lock()
+VIDEO = {"avail": False, "seq": 0, "time": 0.0, "busy": False}
+BOOT_STARTED = [False]
+BOOT_LOCK = threading.Lock()
 STATE = {
     "udid": None,
     "booted": False,
@@ -41,6 +51,9 @@ STATE = {
     "size": 0,
     "last_err": "",
     "app_installed": False,
+    "video": False,
+    "video_seq": 0,
+    "video_err": "",
     "started": time.time(),
 }
 
@@ -76,17 +89,19 @@ button{flex:0 0 auto;background:var(--panel);color:var(--txt);border:1px solid #
 button:active{background:var(--pink);border-color:var(--pink);color:#12060d}
 button.on{background:var(--pink);border-color:var(--pink);color:#12060d}
 #stage{display:flex;align-items:center;justify-content:center;padding:0 8px 10px}
-#frame{width:100%;max-width:1180px;height:auto;border-radius:12px;background:#000;box-shadow:0 10px 40px rgba(0,0,0,.65);display:block;min-height:120px}
+#frame,#vid{width:100%;max-width:1180px;height:auto;border-radius:12px;background:#000;box-shadow:0 10px 40px rgba(0,0,0,.65);display:block;min-height:120px}
+#vid{display:none}
 #hint{color:var(--mut);font-size:12px;padding:0 14px 18px;text-align:center;line-height:1.5}
-</style></head><body>
+</style><script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script></head><body>
 <header><div class="brand">DRUNKEN GODDESS REFLUX <span>· live sim</span></div><div id="st">connecting…</div></header>
 <nav id="nav"></nav>
-<div id="stage"><img id="frame" alt="Live simulator"></div>
-<div id="hint">Live mirror of the iOS simulator build (~2 fps). Tap a button to switch screens.</div>
+<div id="stage"><img id="frame" alt="Live simulator"><video id="vid" autoplay muted playsinline controls></video></div>
+<div id="hint">Live video of the iOS simulator build (HLS). Tap a button to switch screens.</div>
 <script>
 const names=[["title","Title"],["intro","Intro"],["walk","Walk"],["bar","Bar"],["match","Match"],["settings","Settings"],["cards","Cards"]];
-const nav=document.getElementById('nav'), frame=document.getElementById('frame'), st=document.getElementById('st');
+const nav=document.getElementById('nav'), frame=document.getElementById('frame'), vid=document.getElementById('vid'), st=document.getElementById('st');
 let active="";
+let videoReady=false, hlsObj=null;
 for(const [id,label] of names){
   const b=document.createElement('button'); b.textContent=label; b.dataset.id=id;
   b.onclick=()=>go(id,b); nav.appendChild(b);
@@ -101,13 +116,46 @@ async function go(id,btn){
     if(!j.ok) st.textContent='launch failed: '+(j.error||j.err||'?');
   }catch(e){ st.textContent='launch error'; }
 }
+function showVideo(on){
+  videoReady=on;
+  vid.style.display=on?'block':'none';
+  frame.style.display=on?'none':'block';
+}
+function startVideo(){
+  if(videoReady) return;
+  const url='/live.m3u8?t='+Date.now();
+  try{
+    if(window.Hls && Hls.isSupported()){
+      hlsObj=new Hls({liveSyncDurationCount:2, liveMaxLatencyDurationCount:8, lowLatencyMode:false});
+      hlsObj.on(Hls.Events.ERROR,(e,d)=>{
+        if(d && d.fatal){
+          try{hlsObj.destroy()}catch(_){}
+          hlsObj=null; showVideo(false); setTimeout(tryStart,3000);
+        }
+      });
+      hlsObj.loadSource(url); hlsObj.attachMedia(vid);
+      showVideo(true); vid.play().catch(()=>{});
+    }else if(vid.canPlayType('application/vnd.apple.mpegurl')){
+      vid.onerror=()=>{ showVideo(false); setTimeout(tryStart,3000); };
+      vid.src=url; showVideo(true); vid.play().catch(()=>{});
+    }else{
+      setTimeout(tryStart,5000);
+    }
+  }catch(e){ showVideo(false); setTimeout(tryStart,4000); }
+}
+function tryStart(){
+  fetch('/status',{cache:'no-store'}).then(r=>r.json()).then(j=>{
+    if(j.video) startVideo(); else setTimeout(tryStart,1500);
+  }).catch(()=>setTimeout(tryStart,2500));
+}
 function tick(){
   const im=new Image();
-  im.onload=()=>{ frame.src=im.src; setTimeout(tick, 40); };
-  im.onerror=()=>{ setTimeout(tick, 500); };
+  im.onload=()=>{ frame.src=im.src; setTimeout(tick, 800); };
+  im.onerror=()=>{ setTimeout(tick, 1200); };
   im.src='/frame.jpg?t='+Date.now();
 }
 tick();
+tryStart();
 setInterval(async()=>{
   try{
     const j=await (await fetch('/status',{cache:'no-store'})).json();
@@ -117,6 +165,8 @@ setInterval(async()=>{
     }
     if(j.msg && j.msg.startsWith('launch failed')) st.textContent=j.msg;
     else if(j.msg && j.msg.startsWith('boot')) st.textContent=j.msg;
+    else if(j.video && j.video_seq) st.textContent=(j.screen||'sim')+' · live video · '+j.video_seq;
+    else if(j.video_err) st.textContent=(j.screen||'sim')+' · '+(j.video_err||'').slice(0,40);
     else st.textContent=(j.screen||'sim')+' · '+(j.fps||0).toFixed(1)+' fps';
     if(!active){
       document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on', x.dataset.id===j.screen));
@@ -139,16 +189,26 @@ def find_device():
     ).stdout
     j = json.loads(out)
     cands = []
+    # Prefer the proven-fast iOS 26.2 runtime over newer runtimes on this image.
     for rt, devs in j.get("devices", {}).items():
         if "iOS" not in rt:
             continue
+        rank = 0 if "iOS-26-2" in rt else (1 if "iOS" in rt else 2)
         for d in devs:
             if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                cands.append(d)
+                cands.append((rank, d))
     if not cands:
         return None
-    cands.sort(key=lambda d: (0 if d.get("name") == "iPhone 17 Pro" else 1, d.get("name", "")))
-    return cands[0].get("udid")
+    cands.sort(key=lambda rd: (rd[0], 0 if rd[1].get("name") == "iPhone 17 Pro" else 1, rd[1].get("name", "")))
+    return cands[0][1].get("udid")
+
+
+def ensure_boot():
+    with BOOT_LOCK:
+        if BOOT_STARTED[0]:
+            return
+        BOOT_STARTED[0] = True
+    threading.Thread(target=boot_loop, daemon=True).start()
 
 
 def boot_loop():
@@ -174,6 +234,12 @@ def screenshot_loop():
     while True:
         if not STATE["booted"]:
             time.sleep(0.5)
+            continue
+        with VIDEO_LOCK:
+            busy = VIDEO["busy"]
+            fresh = (time.time() - VIDEO["time"]) < 10.0
+        if busy or fresh:
+            time.sleep(0.4)
             continue
         udid = STATE["udid"]
         try:
@@ -203,10 +269,130 @@ def screenshot_loop():
             time.sleep(0.25)
 
 
+def _stop_stale_recorders():
+    try:
+        r = subprocess.run(["pgrep", "-f", "simctl io .* recordVideo"],
+                           capture_output=True, text=True, timeout=5)
+        for line in r.stdout.split():
+            try:
+                os.kill(int(line), signal.SIGINT)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def video_loop():
+    if not os.access(FFMPEG, os.X_OK):
+        set_state(video_err="ffmpeg missing")
+        return
+    os.makedirs(HLS_DIR, exist_ok=True)
+    for f in list(os.listdir(HLS_DIR)):
+        try:
+            os.unlink(os.path.join(HLS_DIR, f))
+        except Exception:
+            pass
+    _stop_stale_recorders()
+    seq = 0
+    segs = []
+    fails = 0
+    while True:
+        if not STATE["booted"] or not STATE["udid"]:
+            time.sleep(0.5)
+            continue
+        udid = STATE["udid"]
+        raw = os.path.join(HLS_DIR, "raw_%d.mp4" % seq)
+        seg = os.path.join(HLS_DIR, "seg_%d.ts" % seq)
+        p = None
+        try:
+            if os.path.exists(raw):
+                os.unlink(raw)
+            with VIDEO_LOCK:
+                VIDEO["busy"] = True
+            p = subprocess.Popen(
+                ["xcrun", "simctl", "io", udid, "recordVideo", "--codec=h264", "--force", raw],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            time.sleep(SEG_SECS)
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+            try:
+                rc = p.wait(timeout=25)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                rc = p.wait(timeout=5)
+            with VIDEO_LOCK:
+                VIDEO["busy"] = False
+            err = ""
+            try:
+                err = (p.stderr.read() or "").strip()[-260:]
+            except Exception:
+                pass
+            if not os.path.exists(raw) or os.path.getsize(raw) < 8192:
+                fails += 1
+                set_state(video_err=("recordVideo rc=%s %s" % (rc, err))[:180])
+                if "Resource busy" in err:
+                    _stop_stale_recorders()
+                    time.sleep(3)
+                else:
+                    time.sleep(min(5, 1 + fails))
+                continue
+            r = subprocess.run(
+                [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", raw,
+                 "-an", "-c:v", "copy", "-f", "mpegts", seg],
+                capture_output=True, text=True, timeout=40)
+            if r.returncode != 0 or not os.path.exists(seg):
+                fails += 1
+                set_state(video_err=("ffmpeg: " + (r.stderr or ""))[-180:])
+                time.sleep(1)
+                continue
+            fails = 0
+            seq += 1
+            segs.append(seq - 1)
+            while len(segs) > HLS_WINDOW:
+                old = segs.pop(0)
+                try:
+                    os.unlink(os.path.join(HLS_DIR, "seg_%d.ts" % old))
+                except Exception:
+                    pass
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3",
+                     "#EXT-X-TARGETDURATION:%d" % (int(SEG_SECS) + 2),
+                     "#EXT-X-MEDIA-SEQUENCE:%d" % segs[0],
+                     "#EXT-X-DISCONTINUITY-SEQUENCE:%d" % segs[0]]
+            for i, s in enumerate(segs):
+                if i > 0:
+                    lines.append("#EXT-X-DISCONTINUITY")
+                lines.append("#EXTINF:%.2f," % SEG_SECS)
+                lines.append("seg_%d.ts" % s)
+            tmp = os.path.join(HLS_DIR, "live.m3u8.tmp")
+            with open(tmp, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp, os.path.join(HLS_DIR, "live.m3u8"))
+            with VIDEO_LOCK:
+                VIDEO["avail"] = True
+                VIDEO["seq"] = seq
+                VIDEO["time"] = time.time()
+            set_state(video=True, video_seq=seq, video_err="")
+            try:
+                os.unlink(raw)
+            except Exception:
+                pass
+        except Exception as e:
+            set_state(video_err="video: " + str(e)[:180])
+            with VIDEO_LOCK:
+                VIDEO["busy"] = False
+            try:
+                if p is not None and p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+            time.sleep(1)
+
+
 def launch(screen, extra_env=None):
     if screen not in SCREENS:
         return {"ok": False, "error": "unknown screen " + str(screen)}
     if not STATE["booted"] or not STATE["udid"]:
+        ensure_boot()
         return {"ok": False, "error": "simulator not booted yet: " + str(STATE.get("msg"))}
     udid = STATE["udid"]
     if not os.path.isdir(APP):
@@ -297,6 +483,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, "no frame yet\n", "text/plain")
             else:
                 self._send(200, b, "image/jpeg")
+        elif p == "/live.m3u8":
+            try:
+                with open(os.path.join(HLS_DIR, "live.m3u8"), "rb") as f:
+                    b = f.read()
+            except Exception:
+                self._send(503, "no video yet\n", "text/plain")
+                return
+            self._send(200, b, "application/vnd.apple.mpegurl")
+        elif p.startswith("/hls/") and p.endswith(".ts"):
+            m = re.fullmatch(r"seg_(\d+)\.ts", p.rsplit("/", 1)[-1])
+            if not m:
+                self._json(404, {"error": "not found"})
+                return
+            try:
+                with open(os.path.join(HLS_DIR, m.group(0)), "rb") as f:
+                    b = f.read()
+            except Exception:
+                self._send(404, "gone\n", "text/plain")
+                return
+            self._send(200, b, "video/mp2t")
         else:
             self._json(404, {"error": "not found"})
 
@@ -326,6 +532,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "bad json: " + str(e)[:120]})
                 return
             self._json(200, launch(j.get("screen", "title"), j.get("env")))
+            return
+        if p == "/boot":
+            ensure_boot()
+            self._json(200, {"ok": True, "started": True})
             return
         if p == "/exec":
             n = int(self.headers.get("Content-Length", "0"))
@@ -393,9 +603,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    print("live server starting on port %d token=%s" % (PORT, "set" if TOKEN else "EMPTY"), flush=True)
-    threading.Thread(target=boot_loop, daemon=True).start()
+    print("live server starting on port %d token=%s boot=%s" %
+          (PORT, "set" if TOKEN else "EMPTY", os.environ.get("LIVE_BOOT", "1")), flush=True)
+    if os.environ.get("LIVE_BOOT", "1") != "0":
+        ensure_boot()
     threading.Thread(target=screenshot_loop, daemon=True).start()
+    threading.Thread(target=video_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.daemon_threads = True
     print("listening on 127.0.0.1:%d" % PORT, flush=True)
