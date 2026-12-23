@@ -11,10 +11,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Start live host
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           LIVE_TOKEN: ${{ secrets.LIVE_TOKEN }}
+          LIVE_BOOT: "1"
         run: |
           set -euo pipefail
           mkdir -p /Users/runner/gd/native2
@@ -26,41 +28,9 @@ jobs:
           tar xzf /tmp/cf.tgz -C /tmp
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
-          python3 -m py_compile tools/live.py tools/pubfile.py
-          python3 tools/live.py > /tmp/live.log 2>&1 &
-          LIVE_PID=$!
-          publish_url() { python3 tools/pubfile.py live_url.txt "$1" || true; }
-          CF_PID=""
-          start_cf() {
-            : > /tmp/cf.log
-            /tmp/cloudflared tunnel --url http://127.0.0.1:8090 --no-autoupdate --protocol http2 > /tmp/cf.log 2>&1 &
-            CF_PID=$!
-            URL=""
-            for i in $(seq 1 45); do
-              sleep 2
-              URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
-              [ -n "$URL" ] && break
-              kill -0 "$CF_PID" 2>/dev/null || break
-            done
-            if [ -n "$URL" ]; then
-              echo "LIVE_URL=$URL"
-              publish_url "$URL"
-            else
-              echo "cloudflared URL not found yet"
-              tail -5 /tmp/cf.log || true
-            fi
-          }
-          start_cf
-          while true; do
-            if ! kill -0 "$LIVE_PID" 2>/dev/null; then
-              echo "restarting live.py $(date -u)"
-              python3 tools/live.py >> /tmp/live.log 2>&1 &
-              LIVE_PID=$!
-            fi
-            if ! kill -0 "$CF_PID" 2>/dev/null; then
-              echo "restarting cloudflared $(date -u)"
-              sleep 2
-              start_cf
-            fi
-            sleep 8
-          done
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/ffmpeg \
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64"
+          chmod +x /tmp/ffmpeg
+          /tmp/ffmpeg -version 2>&1 | head -1
+          python3 -m py_compile tools/live.py tools/pubfile.py tools/hostd.py
+          exec python3 tools/hostd.py
