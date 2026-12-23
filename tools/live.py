@@ -211,18 +211,17 @@ let frameFail=0, lastFrame=0, loading=false;
 function tick(){
   if(loading) return;
   loading=true;
-  const im=new Image();
-  im.onload=()=>{
-    view.src=im.src; loading=false; frameFail=0; lastFrame=Date.now();
+  view.onload=()=>{
+    loading=false; frameFail=0; lastFrame=Date.now();
     boot.style.display='none'; dot.classList.remove('bad');
     setTimeout(tick, 12);
   };
-  im.onerror=()=>{
+  view.onerror=()=>{
     loading=false; frameFail++; dot.classList.add('bad');
     if(frameFail>=3){ boot.style.display='block'; boot.innerHTML='<b>Drunken Goddess Reflux</b><br>'+(frameFail>12?'simulator offline — waiting for host…':'waiting for live frames…'); }
     setTimeout(tick, Math.min(1200, 250+frameFail*100));
   };
-  im.src='/frame.jpg?t='+Date.now()+'-'+Math.random().toString(36).slice(2,7);
+  view.src='/frame.jpg?t='+Date.now()+'-'+Math.random().toString(36).slice(2,7);
 }
 tick();
 
