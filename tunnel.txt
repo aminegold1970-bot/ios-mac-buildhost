@@ -1,1 +1,1 @@
-tcp://ptfci-13-105-117-9.run.pinggy-free.link:37885
+tcp://crazx-13-105-117-8.run.pinggy-free.link:37139
