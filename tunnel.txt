@@ -1,1 +1,1 @@
-tcp://rhfra-13-105-117-54.run.pinggy-free.link:38827
+tcp://oszeg-13-105-117-54.run.pinggy-free.link:40781
