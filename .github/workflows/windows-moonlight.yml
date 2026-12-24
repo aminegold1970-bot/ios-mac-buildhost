@@ -1,0 +1,240 @@
+name: windows-moonlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: Sunshine Web UI username
+        required: false
+        default: sunshine
+      password:
+        description: Sunshine Web UI password
+        required: false
+        default: goddess12
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-moonlight
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Diagnostics
+        shell: pwsh
+        run: |
+          Write-Host "user=$env:USERNAME host=$env:COMPUTERNAME session=$env:SESSIONNAME cpus=$env:NUMBER_OF_PROCESSORS"
+          Write-Host "OS: $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution |
+            Format-Table -AutoSize |
+            Out-String |
+            Write-Host
+          try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
+              Write-Host "screen $($_.DeviceName) bounds=$($_.Bounds)"
+            }
+          } catch {
+            Write-Host "screen query failed: $_"
+          }
+          try { (query session 2>&1) | Write-Host } catch {}
+          Write-Host "Public IP: $(curl.exe -s --max-time 10 https://api.ipify.org)"
+
+      - name: Download Sunshine and frpc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "C:\runner-tools"
+          New-Item -ItemType Directory -Force "$root\logs" | Out-Null
+
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o "$root\sunshine.zip" `
+            "https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-lite.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Sunshine download failed rc=$LASTEXITCODE" }
+          Expand-Archive -Force "$root\sunshine.zip" "$root\sunshine-pkg"
+          $sun = Get-ChildItem "$root\sunshine-pkg" -Recurse -Filter sunshine.exe | Select-Object -First 1
+          if (-not $sun) { throw "sunshine.exe not found in archive" }
+          "SUNSHINE_DIR=$($sun.Directory.FullName)" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o "$root\frp.zip" `
+            "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "frp download failed rc=$LASTEXITCODE" }
+          Expand-Archive -Force "$root\frp.zip" "$root\frp-pkg"
+          $frpc = Get-ChildItem "$root\frp-pkg" -Recurse -Filter frpc.exe | Select-Object -First 1
+          if (-not $frpc) { throw "frpc.exe not found in archive" }
+          "FRPC_EXE=$($frpc.FullName)" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+          Write-Host "Sunshine dir: $($sun.Directory.FullName)"
+          Write-Host "frpc: $($frpc.FullName)"
+
+      - name: Configure Sunshine and frpc
+        shell: pwsh
+        env:
+          SUN_USER: ${{ inputs.username }}
+          SUN_PASS: ${{ inputs.password }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = $env:SUNSHINE_DIR
+          $cfgDir = Join-Path $dir "config"
+          New-Item -ItemType Directory -Force $cfgDir | Out-Null
+
+          $cfg = @(
+            'address_family = ipv4',
+            'origin_web_ui_allowed = wan',
+            'encoder = software',
+            'sw_preset = ultrafast',
+            'sw_tune = zerolatency',
+            'hevc_mode = 0',
+            'av1_mode = 0',
+            'min_log_level = info',
+            'sunshine_name = Windows10-Moonlight',
+            'csrf_allowed_origins = https://140.238.31.98:47990,https://140.238.31.98'
+          ) -join "`n"
+          Set-Content -Path (Join-Path $cfgDir 'sunshine.conf') -Value $cfg -Encoding ascii
+
+          $credsOut = & (Join-Path $dir 'sunshine.exe') --creds $env:SUN_USER $env:SUN_PASS 2>&1
+          $credsOut | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "sunshine --creds failed rc=$LASTEXITCODE" }
+          if (-not (Test-Path (Join-Path $cfgDir 'sunshine_state.json'))) {
+            throw "sunshine_state.json was not created"
+          }
+          Write-Host "Sunshine config:"
+          Get-Content (Join-Path $cfgDir 'sunshine.conf')
+
+          $lines = @(
+            'serverAddr = "140.238.31.98"',
+            'serverPort = 8000',
+            'auth.method = "token"',
+            'auth.token = "public.freefrp.com"',
+            'log.to = "C:/runner-tools/logs/frpc.log"',
+            'log.level = "info"',
+            'loginFailExit = false'
+          )
+          $proxies = @(
+            @('sunshine-https', 'tcp', 47984),
+            @('sunshine-http', 'tcp', 47989),
+            @('sunshine-web', 'tcp', 47990),
+            @('sunshine-rtsp', 'tcp', 48010),
+            @('sunshine-video', 'udp', 47998),
+            @('sunshine-control', 'udp', 47999),
+            @('sunshine-audio', 'udp', 48000),
+            @('sunshine-mic', 'udp', 48002)
+          )
+          foreach ($p in $proxies) {
+            $lines += ''
+            $lines += '[[proxies]]'
+            $lines += "name = `"$($p[0])`""
+            $lines += "type = `"$($p[1])`""
+            $lines += 'localIP = "127.0.0.1"'
+            $lines += "localPort = $($p[2])"
+            $lines += "remotePort = $($p[2])"
+          }
+          Set-Content -Path 'C:\runner-tools\frpc.toml' -Value ($lines -join "`n") -Encoding ascii
+          Write-Host "frpc config:"
+          Get-Content 'C:\runner-tools\frpc.toml'
+
+      - name: Start Sunshine and FreeFrp tunnel
+        shell: pwsh
+        env:
+          SUN_USER: ${{ inputs.username }}
+          SUN_PASS: ${{ inputs.password }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $root = "C:\runner-tools"
+          $logs = "$root\logs"
+          $sunLog = Join-Path $env:SUNSHINE_DIR "config\sunshine.log"
+          $sunExe = Join-Path $env:SUNSHINE_DIR "sunshine.exe"
+
+          $sun = Start-Process -FilePath $sunExe -WorkingDirectory $env:SUNSHINE_DIR `
+            -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\sunshine-stdout.log" `
+            -RedirectStandardError "$logs\sunshine-stderr.log"
+          Start-Sleep -Seconds 8
+
+          $frpc = Start-Process -FilePath $env:FRPC_EXE -ArgumentList @("-c", "$root\frpc.toml") `
+            -WorkingDirectory $root -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\frpc-stdout.log" `
+            -RedirectStandardError "$logs\frpc-stderr.log"
+          Start-Sleep -Seconds 8
+
+          Write-Host "sunshine pid=$($sun.Id) alive=$(-not $sun.HasExited)"
+          Write-Host "frpc pid=$($frpc.Id) alive=$(-not $frpc.HasExited)"
+
+          $localOk = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            $code = (& curl.exe -sk --max-time 3 -o NUL -w "%{http_code}" "https://127.0.0.1:47990/") -join ''
+            if ($code -eq "200") { $localOk = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          Write-Host "local_web_ok=$localOk"
+
+          $apiOk = $false
+          if ($localOk) {
+            $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
+            $api = (& curl.exe -sk --max-time 5 -u $cred "https://127.0.0.1:47990/api/apps") -join "`n"
+            Write-Host "local_apps=$($api.Substring(0, [Math]::Min(300, $api.Length)))"
+            if ($api -match '"apps"') { $apiOk = $true }
+          }
+          Write-Host "local_api_ok=$apiOk"
+
+          $pubOk = $false
+          for ($i = 0; $i -lt 10; $i++) {
+            $code = (& curl.exe -sk --max-time 8 -o NUL -w "%{http_code}" "https://140.238.31.98:47990/") -join ''
+            if ($code -eq "200") { $pubOk = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          Write-Host "public_web_ok=$pubOk"
+
+          Write-Host "----- frpc.log -----"
+          if (Test-Path "$logs\frpc.log") { Get-Content "$logs\frpc.log" -Tail 60 }
+          Write-Host "----- frpc-stderr.log -----"
+          if (Test-Path "$logs\frpc-stderr.log") { Get-Content "$logs\frpc-stderr.log" -Tail 20 }
+          Write-Host "----- sunshine-stderr.log -----"
+          if (Test-Path "$logs\sunshine-stderr.log") { Get-Content "$logs\sunshine-stderr.log" -Tail 30 }
+          Write-Host "----- sunshine.log -----"
+          if (Test-Path $sunLog) { Get-Content $sunLog -Tail 80 }
+
+          if (-not $localOk -or -not $apiOk -or -not $pubOk) {
+            Write-Host "Startup checks failed; stopping."
+            if (-not $sun.HasExited) { Stop-Process -Id $sun.Id -Force -ErrorAction SilentlyContinue }
+            if (-not $frpc.HasExited) { Stop-Process -Id $frpc.Id -Force -ErrorAction SilentlyContinue }
+            exit 1
+          }
+
+          Write-Host "============================================================"
+          Write-Host " WINDOWS MOONLIGHT HOST READY"
+          Write-Host " Add PC in Moonlight: [::ffff:140.238.31.98]"
+          Write-Host " Sunshine Web UI (pairing PIN): https://140.238.31.98:47990"
+          Write-Host " Username: $($env:SUN_USER)"
+          Write-Host " Password: $($env:SUN_PASS)"
+          Write-Host " Suggested stream: 1280x720, 30 fps, 10 Mbps, H.264"
+          Write-Host " Keep this job running while connected."
+          Write-Host "============================================================"
+
+          $start = Get-Date
+          $tick = 0
+          while ($true) {
+            Start-Sleep -Seconds 30
+            $tick++
+            if ($sun.HasExited) {
+              Write-Host "Sunshine exited rc=$($sun.ExitCode)"
+              if (Test-Path $sunLog) { Get-Content $sunLog -Tail 60 }
+              exit 1
+            }
+            if ($frpc.HasExited) {
+              Write-Host "frpc exited rc=$($frpc.ExitCode)"
+              if (Test-Path "$logs\frpc.log") { Get-Content "$logs\frpc.log" -Tail 40 }
+              exit 1
+            }
+            if (($tick % 4) -eq 0) {
+              $mins = [int]((Get-Date) - $start).TotalMinutes
+              Write-Host "$(Get-Date -Format o) alive ${mins}m sunshine=$($sun.Id) frpc=$($frpc.Id)"
+            }
+          }
