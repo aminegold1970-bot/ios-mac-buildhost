@@ -1,1 +1,1 @@
-tcp://wniwa-13-105-49-195.run.pinggy-free.link:42969
+tcp://jigau-13-105-49-192.run.pinggy-free.link:42237
