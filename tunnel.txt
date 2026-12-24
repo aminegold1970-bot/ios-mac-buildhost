@@ -1,1 +1,1 @@
-tcp://psqlm-13-105-49-150.run.pinggy-free.link:45925
+tcp://reqat-13-105-49-151.run.pinggy-free.link:33429
