@@ -6,7 +6,7 @@ on:
       username:
         description: Windows RDP username
         required: false
-        default: runneradmin
+        default: RDP
       password:
         description: Windows RDP password
         required: false
