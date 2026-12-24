@@ -7,6 +7,10 @@ on:
         description: Sunshine Web UI username
         required: false
         default: sunshine
+      password:
+        description: Sunshine Web UI password
+        required: false
+        default: goddess12
 
 permissions:
   contents: read
@@ -64,22 +68,6 @@ jobs:
           Write-Host "Public IP:"
           curl.exe -s --max-time 10 https://api.ipify.org
 
-      - name: Validate Secrets
-        shell: pwsh
-        env:
-          SUN_PASS: ${{ secrets.SUNSHINE_PASSWORD }}
-          FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:SUN_PASS)) {
-            throw "Missing SUNSHINE_PASSWORD GitHub secret."
-          }
-
-          if ([string]::IsNullOrWhiteSpace($env:FRP_TOKEN)) {
-            throw "Missing FRP_TOKEN GitHub secret."
-          }
-
-          Write-Host "Required secrets are configured."
-
       - name: Download Sunshine and FRPC
         shell: pwsh
         run: |
@@ -94,7 +82,7 @@ jobs:
 
           curl.exe -fsSL --retry 3 --retry-delay 2 `
             -o "$root\sunshine.zip" `
-            "https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-lite.zip"
+            "https://github.com/SunshineStream/Sunshine/releases/download/v2026.1224.162813/Sunshine-Windows-AMD64-lite.zip"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Sunshine download failed."
@@ -147,8 +135,8 @@ jobs:
         shell: pwsh
         env:
           SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ secrets.SUNSHINE_PASSWORD }}
-          FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
+          SUN_PASS: ${{ inputs.password }}
+          FRP_TOKEN: public.freefrp.com
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -169,8 +157,8 @@ jobs:
             'sw_tune = zerolatency',
             'hevc_mode = 0',
             'av1_mode = 0',
-            'min_log_level = info',
-            'sunshine_name = Windows-Moonlight',
+            'min_log_level = debug',
+            'sunshine_name = Windows10-Moonlight',
             'csrf_allowed_origins = https://140.238.31.98:47990,https://140.238.31.98'
           ) -join "`n"
 
@@ -241,18 +229,15 @@ jobs:
           )
 
           $proxies = @(
-            @('sunshine-https', 'tcp', 47984),
-            @('sunshine-http', 'tcp', 47989),
-            @('sunshine-web', 'tcp', 47990),
-            @('sunshine-rtsp', 'tcp', 48010),
-
-            @('sunshine-video', 'udp', 47998),
-            @('sunshine-control', 'udp', 47999),
-            @('sunshine-audio', 'udp', 48000),
-            @('sunshine-mic', 'udp', 48002),
-
-            # Missing UDP RTSP port added
-            @('sunshine-rtsp-udp', 'udp', 48010)
+            @('sunshine-https', 'tcp', 47984, 47984),
+            @('sunshine-http', 'tcp', 47989, 47989),
+            @('sunshine-web', 'tcp', 47990, 47990),
+            @('sunshine-rtsp', 'tcp', 48011, 48010),
+            @('sunshine-video', 'udp', 47998, 47998),
+            @('sunshine-control', 'udp', 47999, 47999),
+            @('sunshine-audio', 'udp', 48000, 48000),
+            @('sunshine-mic', 'udp', 48002, 48002),
+            @('sunshine-rtsp-udp', 'udp', 48010, 48010)
           )
 
           foreach ($p in $proxies) {
@@ -262,7 +247,7 @@ jobs:
             $lines += "type = `"$($p[1])`""
             $lines += 'localIP = "127.0.0.1"'
             $lines += "localPort = $($p[2])"
-            $lines += "remotePort = $($p[2])"
+            $lines += "remotePort = $($p[3])"
           }
 
           Set-Content `
@@ -277,7 +262,7 @@ jobs:
         shell: pwsh
         env:
           SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ secrets.SUNSHINE_PASSWORD }}
+          SUN_PASS: ${{ inputs.password }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -309,6 +294,97 @@ jobs:
           }
 
           Write-Host "Sunshine PID: $($sun.Id)"
+
+          $relayScript = @'
+          import asyncio
+          import socket
+
+          LISTEN = ("127.0.0.1", 48011)
+          TARGET = ("127.0.0.1", 48010)
+          HEADER_LEN = 24
+
+
+          async def pipe(reader, writer):
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          break
+                      writer.write(data)
+                      await writer.drain()
+              except Exception:
+                  pass
+              finally:
+                  try:
+                      writer.close()
+                  except Exception:
+                      pass
+
+
+          async def handle(client_reader, client_writer):
+              try:
+                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
+              except Exception:
+                  client_writer.close()
+                  return
+              try:
+                  for sock_writer in (client_writer, upstream_writer):
+                      sock = sock_writer.get_extra_info("socket")
+                      if sock is not None:
+                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                  header = bytearray()
+                  while len(header) < HEADER_LEN:
+                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
+                      if not chunk:
+                          break
+                      header.extend(chunk)
+                  if header:
+                      upstream_writer.write(bytes(header))
+                      await upstream_writer.drain()
+                      await asyncio.sleep(0.35)
+                  await asyncio.gather(
+                      pipe(client_reader, upstream_writer),
+                      pipe(upstream_reader, client_writer),
+                  )
+              except Exception:
+                  pass
+              finally:
+                  for w in (upstream_writer, client_writer):
+                      try:
+                          w.close()
+                      except Exception:
+                          pass
+
+
+          async def main():
+              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
+              async with server:
+                  await server.serve_forever()
+
+
+          asyncio.run(main())
+          '@
+          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
+          $relay = Start-Process `
+            -FilePath "python" `
+            -ArgumentList @("-u", "$root\rtsp_relay.py") `
+            -WorkingDirectory $root `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\relay-stdout.log" `
+            -RedirectStandardError "$logs\relay-stderr.log"
+
+          Start-Sleep -Seconds 2
+
+          if ($relay.HasExited) {
+            Write-Host "relay stderr:"
+            if (Test-Path "$logs\relay-stderr.log") {
+              Get-Content "$logs\relay-stderr.log" -Tail 40
+            }
+            throw "Relay exited unexpectedly: $($relay.ExitCode)"
+          }
+
+          Write-Host "Relay PID: $($relay.Id)"
 
           Write-Host "Starting FRPC..."
 
@@ -457,6 +533,16 @@ jobs:
               exit 1
             }
 
+            if ($relay.HasExited) {
+              Write-Host "Relay exited: $($relay.ExitCode)"
+
+              if (Test-Path "$logs\relay-stderr.log") {
+                Get-Content "$logs\relay-stderr.log" -Tail 80
+              }
+
+              exit 1
+            }
+
             if ($frpc.HasExited) {
               Write-Host "FRPC exited: $($frpc.ExitCode)"
 
@@ -472,6 +558,7 @@ jobs:
 
               Write-Host "$((Get-Date).ToString('o')) alive ${mins}m"
               Write-Host "Sunshine PID: $($sun.Id)"
+              Write-Host "Relay PID: $($relay.Id)"
               Write-Host "FRPC PID: $($frpc.Id)"
             }
           }
