@@ -1,0 +1,169 @@
+name: relay-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 10
+
+    steps:
+      - name: Probe relay options from GitHub Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $root = "C:\probe"
+          New-Item -ItemType Directory -Force $root | Out-Null
+
+          function Probe-Ssh {
+            param([string]$Name, [string]$Exe, [string[]]$SshArgs, [int]$WaitSec = 12)
+            $out = "$root\$Name.out"
+            $err = "$root\$Name.err"
+            Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+            Write-Host "===== SSH $Name ====="
+            $p = Start-Process -FilePath $Exe -ArgumentList $SshArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+            $deadline = (Get-Date).AddSeconds($WaitSec)
+            while ((Get-Date) -lt $deadline -and -not $p.HasExited) { Start-Sleep -Milliseconds 500 }
+            $wasRunning = -not $p.HasExited
+            if ($wasRunning) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            foreach ($f in @($out, $err)) {
+              if (Test-Path $f) {
+                $t = Get-Content -Raw $f -ErrorAction SilentlyContinue
+                if ($t) { Write-Host "--- $f ---"; Write-Host $t }
+              }
+            }
+            $state = if ($wasRunning) { "still-running-killed" } else { "exited code=$($p.ExitCode)" }
+            Write-Host "SSH $Name result: $state"
+          }
+
+          $ssh = "$env:SystemRoot\System32\OpenSSH\ssh.exe"
+          foreach ($h in @("eu.a.pinggy.io", "free.pinggy.io", "a.pinggy.io")) {
+            $name = "pinggy-" + $h.Replace(".", "-")
+            Probe-Ssh -Name $name -Exe $ssh -SshArgs @("-T", "-p", "443", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-R", "0:127.0.0.1:3389", "tcp@$h") -WaitSec 10
+          }
+
+          Write-Host "===== TCP probes ====="
+          $targets = @(
+            @("eu.tunel.live", 2200), @("sgp.tunel.live", 2200), @("us.tunel.live", 2200), @("eu.tunel.live", 443),
+            @("13.143.243.147", 2333), @("193.26.115.30", 2333),
+            @("140.238.31.98", 8000), @("frp.104300.xyz", 7000), @("frp.freefrp.net", 7000),
+            @("84.235.252.196", 7000), @("84.235.242.190", 7000), @("186.244.240.200", 7000)
+          )
+          foreach ($target in $targets) {
+            $h = $target[0]; $port = $target[1]
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $c = $null
+            try {
+              $c = New-Object System.Net.Sockets.TcpClient
+              $ar = $c.BeginConnect($h, $port, $null, $null)
+              if ($ar.AsyncWaitHandle.WaitOne(5000) -and $c.Connected) {
+                $sw.Stop()
+                Write-Host "TCP ${h}:${port} OK $($sw.ElapsedMilliseconds)ms"
+              } else {
+                Write-Host "TCP ${h}:${port} FAIL timeout"
+              }
+            } catch {
+              Write-Host "TCP ${h}:${port} FAIL $($_.Exception.Message)"
+            } finally {
+              if ($c) { $c.Close() }
+            }
+          }
+
+          Probe-Ssh -Name "tunel-eu" -Exe $ssh -SshArgs @("-T", "-p", "2200", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=NUL", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", "-R", "20443:127.0.0.1:3389", "guest@eu.tunel.live") -WaitSec 10
+
+          Write-Host "===== OpenPort test ====="
+          try {
+            $reg = Invoke-RestMethod -Uri "https://openport.pw/api/register" -Method Post -Body "{}" -ContentType "application/json" -TimeoutSec 15
+            if ($reg.token) { Write-Output "::add-mask::$($reg.token)" }
+            Write-Host "register status=$($reg.status) client=$($reg.client_id) remote_port=$($reg.remote_port)"
+            $body = @{ client_id = $reg.client_id; token = $reg.token; protocol = "tcp"; local_port = 18080 } | ConvertTo-Json
+            $conn = Invoke-RestMethod -Uri "https://openport.pw/api/connect" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 15
+            if ($conn.token) { Write-Output "::add-mask::$($conn.token)" }
+            Write-Host "connect status=$($conn.status) host=$($conn.server_host) control_port=$($conn.control_port) remote_port=$($conn.remote_port)"
+            $core = "$root\openport-core.exe"
+            Invoke-WebRequest -Uri "https://openport.pw/client/openport-core.exe" -OutFile $core -TimeoutSec 60 -UseBasicParsing
+            Write-Host "core size=$((Get-Item $core).Length) sha256=$((Get-FileHash $core -Algorithm SHA256).Hash)"
+            $cfg = "$root\op.toml"
+            @(
+              '[client]',
+              "remote_addr = `"$($conn.server_host):$($conn.control_port)`"",
+              'heartbeat_timeout = 40',
+              '',
+              '[client.transport]',
+              'type = "tcp"',
+              '[client.transport.tcp]',
+              'nodelay = true',
+              'keepalive_secs = 20',
+              'keepalive_interval = 5',
+              '',
+              "[client.services.$($reg.client_id)]",
+              'type = "tcp"',
+              "token = `"$($reg.token)`"",
+              'local_addr = "127.0.0.1:18080"',
+              'nodelay = true'
+            ) | Set-Content -Path $cfg -Encoding ASCII
+            $job = Start-Job -ScriptBlock {
+              $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 18080)
+              $listener.Start()
+              try {
+                $client = $listener.AcceptTcpClient()
+                $stream = $client.GetStream()
+                $msg = [System.Text.Encoding]::ASCII.GetBytes("HELLO-FROM-WINDOWS`n")
+                $stream.Write($msg, 0, $msg.Length)
+                $stream.Flush()
+                Start-Sleep -Milliseconds 300
+                $client.Close()
+              } finally {
+                $listener.Stop()
+              }
+            }
+            $coreOut = "$root\op-core.out"
+            $coreErr = "$root\op-core.err"
+            $cp = Start-Process -FilePath $core -ArgumentList @($cfg) -PassThru -WindowStyle Hidden -RedirectStandardOutput $coreOut -RedirectStandardError $coreErr
+            Start-Sleep -Seconds 3
+            Write-Host "core still-running=$(-not $cp.HasExited)"
+            $ok = $false
+            for ($i = 0; $i -lt 8; $i++) {
+              $c = $null
+              try {
+                $c = New-Object System.Net.Sockets.TcpClient
+                $ar = $c.BeginConnect($conn.server_host, [int]$conn.remote_port, $null, $null)
+                if ($ar.AsyncWaitHandle.WaitOne(3000) -and $c.Connected) {
+                  $c.ReceiveTimeout = 3000
+                  $buf = New-Object byte[] 64
+                  $stream = $c.GetStream()
+                  $n = $stream.Read($buf, 0, $buf.Length)
+                  $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                  Write-Host "PUBLIC CONNECT OK iter=$i got=[$($text.Trim())]"
+                  $ok = $true
+                } else {
+                  Write-Host "public connect iter=$i failed"
+                }
+              } catch {
+                Write-Host "public connect iter=$i err=$($_.Exception.Message)"
+              } finally {
+                if ($c) { $c.Close() }
+              }
+              if ($ok) { break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $cp.HasExited) { Stop-Process -Id $cp.Id -Force -ErrorAction SilentlyContinue }
+            Receive-Job $job -Wait -AutoRemoveJob -ErrorAction SilentlyContinue | Out-Null
+            foreach ($f in @($coreOut, $coreErr)) {
+              if (Test-Path $f) { Write-Host "--- $f ---"; Get-Content $f -Tail 20 }
+            }
+            try {
+              $rel = @{ client_id = $reg.client_id; token = $reg.token } | ConvertTo-Json
+              Invoke-RestMethod -Uri "https://openport.pw/api/release" -Method Post -Body $rel -ContentType "application/json" -TimeoutSec 10 | Out-Null
+              Write-Host "released"
+            } catch {
+              Write-Host "release err: $($_.Exception.Message)"
+            }
+          } catch {
+            Write-Host "OpenPort test error: $($_.Exception.Message)"
+          }
+          Write-Host "PROBE DONE"
