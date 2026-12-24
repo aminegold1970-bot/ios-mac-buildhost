@@ -1,0 +1,46 @@
+name: client-pkt-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test payloads to debug host
+        run: |
+          python3 - <<'PY'
+          import socket, time, urllib.request, os
+          pkt = bytes.fromhex("800000640000000127a306ac4acded2ec7782ef3f405d05f69150e6c843a3ad6efcf8b8b083978a9a43881cc014369072a6ea95c3215ae65dd1fbf1b6be071d009bc1f0378bf81e11d9f325f9137a14d1f57757e8f354d2050535db7704e5c1c620febb058cc826a5bd07fc715e0bc740959b019f7cc3ded731b60fc")
+          assert len(pkt) == 124
+          def getlog():
+              with urllib.request.urlopen('http://140.238.31.98:57991/relay.log', timeout=8) as r:
+                  return r.read().decode('utf-8', 'ignore').splitlines()
+          prev = getlog()
+          for name, data in [('B', b'B'*124), ('pkt', pkt), ('B2', b'B'*124), ('pkt2', pkt), ('rand', os.urandom(124))]:
+              t = time.time()
+              s = socket.create_connection(('140.238.31.98', 58010), timeout=8)
+              s.sendall(data)
+              try:
+                  s.settimeout(1.2)
+                  d = s.recv(64)
+                  rr = f'recv={len(d)}'
+              except Exception:
+                  rr = 'timeout'
+              s.close()
+              time.sleep(0.4)
+              cur = getlog()
+              start = 0
+              if prev:
+                  for j in range(len(cur)-1, -1, -1):
+                      if cur[j] == prev[-1]:
+                          start = j + 1
+                          break
+              new = [l for l in cur[start:] if ('handle start' in l or 'header chunk' in l or 'pipe c2u read' in l)]
+              print(f'{name:5} {rr:8} :: ' + ' | '.join(l.split(' ', 1)[1] for l in new), flush=True)
+              prev = cur
+          PY
