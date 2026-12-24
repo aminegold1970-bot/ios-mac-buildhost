@@ -56,7 +56,7 @@ jobs:
           New-Item -ItemType Directory -Force "$root\logs" | Out-Null
 
           curl.exe -fsSL --retry 3 --retry-delay 2 -o "$root\sunshine.zip" `
-            "https://github.com/SunshineStream/Sunshine/releases/latest/download/Sunshine-Windows-AMD64-lite.zip"
+            "https://github.com/SunshineStream/Sunshine/releases/download/v2026.1224.162813/Sunshine-Windows-AMD64-lite.zip"
           if ($LASTEXITCODE -ne 0) { throw "Sunshine download failed rc=$LASTEXITCODE" }
           Expand-Archive -Force "$root\sunshine.zip" "$root\sunshine-pkg"
           $sun = Get-ChildItem "$root\sunshine-pkg" -Recurse -Filter sunshine.exe | Select-Object -First 1
@@ -123,14 +123,14 @@ jobs:
             'loginFailExit = false'
           )
           $proxies = @(
-            @('sunshine-https', 'tcp', 47984),
-            @('sunshine-http', 'tcp', 47989),
-            @('sunshine-web', 'tcp', 47990),
-            @('sunshine-rtsp', 'tcp', 48010),
-            @('sunshine-video', 'udp', 47998),
-            @('sunshine-control', 'udp', 47999),
-            @('sunshine-audio', 'udp', 48000),
-            @('sunshine-mic', 'udp', 48002)
+            @('sunshine-https', 'tcp', 47984, 47984),
+            @('sunshine-http', 'tcp', 47989, 47989),
+            @('sunshine-web', 'tcp', 47990, 47990),
+            @('sunshine-rtsp', 'tcp', 48011, 48010),
+            @('sunshine-video', 'udp', 47998, 47998),
+            @('sunshine-control', 'udp', 47999, 47999),
+            @('sunshine-audio', 'udp', 48000, 48000),
+            @('sunshine-mic', 'udp', 48002, 48002)
           )
           foreach ($p in $proxies) {
             $lines += ''
@@ -139,7 +139,7 @@ jobs:
             $lines += "type = `"$($p[1])`""
             $lines += 'localIP = "127.0.0.1"'
             $lines += "localPort = $($p[2])"
-            $lines += "remotePort = $($p[2])"
+            $lines += "remotePort = $($p[3])"
           }
           Set-Content -Path 'C:\runner-tools\frpc.toml' -Value ($lines -join "`n") -Encoding ascii
           Write-Host "frpc config:"
@@ -163,6 +163,77 @@ jobs:
             -RedirectStandardError "$logs\sunshine-stderr.log"
           Start-Sleep -Seconds 8
 
+          $relayScript = @'
+          import asyncio
+
+          LISTEN = ("127.0.0.1", 48011)
+          TARGET = ("127.0.0.1", 48010)
+          HEADER_LEN = 24
+
+
+          async def pipe(reader, writer):
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          break
+                      writer.write(data)
+                      await writer.drain()
+              except Exception:
+                  pass
+              finally:
+                  try:
+                      writer.close()
+                  except Exception:
+                      pass
+
+
+          async def handle(client_reader, client_writer):
+              try:
+                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
+              except Exception:
+                  client_writer.close()
+                  return
+              try:
+                  header = bytearray()
+                  while len(header) < HEADER_LEN:
+                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
+                      if not chunk:
+                          break
+                      header.extend(chunk)
+                  if header:
+                      upstream_writer.write(bytes(header))
+                      await upstream_writer.drain()
+                      await asyncio.sleep(0.02)
+                  await asyncio.gather(
+                      pipe(client_reader, upstream_writer),
+                      pipe(upstream_reader, client_writer),
+                  )
+              except Exception:
+                  pass
+              finally:
+                  for w in (upstream_writer, client_writer):
+                      try:
+                          w.close()
+                      except Exception:
+                          pass
+
+
+          async def main():
+              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
+              async with server:
+                  await server.serve_forever()
+
+
+          asyncio.run(main())
+          '@
+          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
+          $relay = Start-Process -FilePath "python" -ArgumentList @("$root\rtsp_relay.py") `
+            -WorkingDirectory $root -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\relay-stdout.log" `
+            -RedirectStandardError "$logs\relay-stderr.log"
+          Start-Sleep -Seconds 2
+
           $frpc = Start-Process -FilePath $env:FRPC_EXE -ArgumentList @("-c", "$root\frpc.toml") `
             -WorkingDirectory $root -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput "$logs\frpc-stdout.log" `
@@ -170,6 +241,7 @@ jobs:
           Start-Sleep -Seconds 8
 
           Write-Host "sunshine pid=$($sun.Id) alive=$(-not $sun.HasExited)"
+          Write-Host "relay pid=$($relay.Id) alive=$(-not $relay.HasExited)"
           Write-Host "frpc pid=$($frpc.Id) alive=$(-not $frpc.HasExited)"
 
           $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
@@ -231,6 +303,11 @@ jobs:
               if (Test-Path $sunLog) { Get-Content $sunLog -Tail 60 }
               exit 1
             }
+            if ($relay.HasExited) {
+              Write-Host "relay exited rc=$($relay.ExitCode)"
+              if (Test-Path "$logs\relay-stderr.log") { Get-Content "$logs\relay-stderr.log" -Tail 40 }
+              exit 1
+            }
             if ($frpc.HasExited) {
               Write-Host "frpc exited rc=$($frpc.ExitCode)"
               if (Test-Path "$logs\frpc.log") { Get-Content "$logs\frpc.log" -Tail 40 }
@@ -238,6 +315,6 @@ jobs:
             }
             if (($tick % 4) -eq 0) {
               $mins = [int]((Get-Date) - $start).TotalMinutes
-              Write-Host "$(Get-Date -Format o) alive ${mins}m sunshine=$($sun.Id) frpc=$($frpc.Id)"
+              Write-Host "$(Get-Date -Format o) alive ${mins}m sunshine=$($sun.Id) relay=$($relay.Id) frpc=$($frpc.Id)"
             }
           }
