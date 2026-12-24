@@ -229,16 +229,16 @@ jobs:
           )
 
           $proxies = @(
-            @('sunshine-https', 'tcp', 47984, 57984),
-            @('sunshine-http', 'tcp', 47989, 57989),
-            @('sunshine-web', 'tcp', 47990, 57990),
-            @('sunshine-rtsp', 'tcp', 48011, 58010),
-            @('sunshine-diag', 'tcp', 47991, 57991),
-            @('sunshine-video', 'udp', 47998, 57998),
-            @('sunshine-control', 'udp', 47999, 57999),
-            @('sunshine-audio', 'udp', 48000, 58000),
-            @('sunshine-mic', 'udp', 48002, 58002),
-            @('sunshine-rtsp-udp', 'udp', 48010, 58010)
+            @('ocdebug-https', 'tcp', 47984, 57984),
+            @('ocdebug-http', 'tcp', 47989, 57989),
+            @('ocdebug-web', 'tcp', 47990, 57990),
+            @('ocdebug-rtsp', 'tcp', 48011, 58010),
+            @('ocdebug-diag', 'tcp', 47991, 57991),
+            @('ocdebug-video', 'udp', 47998, 57998),
+            @('ocdebug-control', 'udp', 47999, 57999),
+            @('ocdebug-audio', 'udp', 48000, 58000),
+            @('ocdebug-mic', 'udp', 48002, 58002),
+            @('ocdebug-rtsp-udp', 'udp', 48010, 58010)
           )
 
           foreach ($p in $proxies) {
