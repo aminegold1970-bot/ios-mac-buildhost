@@ -14,12 +14,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Test relay splitting on Windows
+      - name: Test public frp relay chain on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $root = "$env:RUNNER_TEMP\relaytest"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
+
+          Write-Host "Downloading frpc..."
+          $zip = "$root\frp.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
+          Expand-Archive -Path $zip -DestinationPath $root -Force
+          $frpc = Get-ChildItem -Path $root -Recurse -Filter frpc.exe | Select-Object -First 1 -ExpandProperty FullName
+          Write-Host "frpc=$frpc"
 
           $relayScript = @'
           import asyncio
@@ -109,16 +116,12 @@ jobs:
           '@
           Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
 
-          $testScript = @'
+          $upstreamScript = @'
           import asyncio
-          import socket
-          import subprocess
           import sys
           import time
 
-          ROOT = sys.argv[1]
-          got = []
-          t0 = None
+          t0 = time.time()
 
 
           def log(*a):
@@ -133,7 +136,7 @@ jobs:
                       if not data:
                           log("UPSTREAM EOF")
                           break
-                      log(f"UPSTREAM recv {len(data)} bytes: {data[:8].hex()}")
+                      log(f"UPSTREAM recv {len(data)} bytes: {data[:24].hex()}")
               except Exception as e:
                   log("UPSTREAM exc", repr(e))
               finally:
@@ -141,63 +144,91 @@ jobs:
 
 
           async def main():
-              global t0
               server = await asyncio.start_server(upstream, "127.0.0.1", 48010)
               log("fake upstream listening on 48010")
-              relay = subprocess.Popen(
-                  [sys.executable, "-u", ROOT + r"\rtsp_relay.py"],
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.PIPE,
-                  text=True,
-              )
-              await asyncio.sleep(1.0)
-              for mode in ("whole", "two", "whole_again"):
-                  log(f"=== TEST {mode} ===")
-                  reader, writer = await asyncio.open_connection("127.0.0.1", 48011)
-                  log("client connected")
-                  data = b"A" * 124
-                  if mode == "whole" or mode == "whole_again":
-                      writer.write(data)
-                      await writer.drain()
-                      log("client wrote 124 in one call")
-                  else:
-                      writer.write(data[:24])
-                      await writer.drain()
-                      log("client wrote 24")
-                      await asyncio.sleep(0.1)
-                      writer.write(data[24:])
-                      await writer.drain()
-                      log("client wrote 100")
-                  await asyncio.sleep(1.0)
-                  writer.close()
-                  await asyncio.sleep(0.3)
-              relay.terminate()
-              try:
-                  out, err = relay.communicate(timeout=3)
-              except Exception:
-                  relay.kill()
-                  out, err = relay.communicate()
-              log("=== RELAY STDOUT ===")
-              print(out)
-              log("=== RELAY STDERR ===")
-              print(err)
-              server.close()
+              await asyncio.Event().wait()
 
 
-          t0 = time.time()
           asyncio.run(main())
           '@
-          Set-Content -Path "$root\test_relay.py" -Value $testScript -Encoding ascii
+          Set-Content -Path "$root\fake_upstream.py" -Value $upstreamScript -Encoding ascii
 
-          Push-Location $root
-          try {
-            python -u "$root\test_relay.py" "$root"
-          } finally {
-            Pop-Location
-          }
+          $frpcToml = @'
+          serverAddr = "140.238.31.98"
+          serverPort = 8000
+          loginFailExit = false
+          auth.method = "token"
+          auth.token = "public.freefrp.com"
+          log.to = "CONSOLE"
+          log.level = "debug"
 
-      - name: Diagnostics
-        shell: pwsh
-        run: |
-          Write-Host "Python version:"
-          python --version
+          [[proxies]]
+          name = "opencode-rtsp-chain-test"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 48011
+          remotePort = 58010
+          '@
+          Set-Content -Path "$root\frpc.toml" -Value $frpcToml -Encoding ascii
+
+          $up = Start-Process -FilePath "python" -ArgumentList @("-u", "$root\fake_upstream.py") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\up.log" -RedirectStandardError "$root\up.err"
+          $relay = Start-Process -FilePath "python" -ArgumentList @("-u", "$root\rtsp_relay.py") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\relay.log" -RedirectStandardError "$root\relay.err"
+          Start-Sleep -Seconds 2
+          $client = Start-Process -FilePath $frpc -ArgumentList @("-c", "$root\frpc.toml") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\frpc.log" -RedirectStandardError "$root\frpc.err"
+          Start-Sleep -Seconds 5
+
+          Write-Host "=== FRPC LOG ==="
+          if (Test-Path "$root\frpc.log") { Get-Content "$root\frpc.log" -Tail 60 }
+          Write-Host "=== FRPC ERR ==="
+          if (Test-Path "$root\frpc.err") { Get-Content "$root\frpc.err" -Tail 60 }
+
+          $clientScript = @'
+          import socket
+          import sys
+          import time
+
+          mode = sys.argv[1]
+          host = "140.238.31.98"
+          port = 58010
+          t = time.time()
+          s = socket.create_connection((host, port), timeout=10)
+          print("connected after", round(time.time() - t, 2), flush=True)
+          data = b"A" * 124
+          if mode == "whole":
+              s.sendall(data)
+              print("sent whole", flush=True)
+          else:
+              s.send(data[:24])
+              print("sent 24", flush=True)
+              s.send(data[24:])
+              print("sent 100", flush=True)
+          s.settimeout(1.5)
+          try:
+              d = s.recv(1024)
+              print("recv", len(d), d[:12].hex(), flush=True)
+          except Exception as e:
+              print("recv exc", type(e).__name__, e, flush=True)
+          s.close()
+          '@
+          Set-Content -Path "$root\client.py" -Value $clientScript -Encoding ascii
+
+          Write-Host "=== PUBLIC CHAIN WHOLE ==="
+          python -u "$root\client.py" whole
+          Start-Sleep -Seconds 1
+          Write-Host "=== PUBLIC CHAIN SPLIT ==="
+          python -u "$root\client.py" split
+          Start-Sleep -Seconds 1
+          Write-Host "=== PUBLIC CHAIN WHOLE AGAIN ==="
+          python -u "$root\client.py" whole
+          Start-Sleep -Seconds 2
+
+          Write-Host "=== UPSTREAM LOG ==="
+          if (Test-Path "$root\up.log") { Get-Content "$root\up.log" -Tail 80 }
+          Write-Host "=== RELAY ERR ==="
+          if (Test-Path "$root\relay.err") { Get-Content "$root\relay.err" -Tail 120 }
+          Write-Host "=== RELAY OUT ==="
+          if (Test-Path "$root\relay.log") { Get-Content "$root\relay.log" -Tail 80 }
+          Write-Host "=== FRPC LOG TAIL ==="
+          if (Test-Path "$root\frpc.log") { Get-Content "$root\frpc.log" -Tail 80 }
+
+          foreach ($p in @($client, $relay, $up)) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
