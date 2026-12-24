@@ -134,11 +134,16 @@ jobs:
       - name: Configure Sunshine and FRPC
         shell: pwsh
         env:
-          SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ inputs.password }}
           FRP_TOKEN: public.freefrp.com
         run: |
           $ErrorActionPreference = "Stop"
+
+          $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $sunUser = $event.inputs.username
+          $sunPass = $event.inputs.password
+          if ([string]::IsNullOrWhiteSpace($sunUser)) { $sunUser = "sunshine" }
+          if ([string]::IsNullOrWhiteSpace($sunPass)) { throw "Sunshine password input is empty." }
+          Write-Output "::add-mask::$sunPass"
 
           $root = "C:\runner-tools"
           $dir = $env:SUNSHINE_DIR
@@ -171,7 +176,7 @@ jobs:
 
           try {
             $credsOut = & (Join-Path $dir 'sunshine.exe') `
-              --creds $env:SUN_USER $env:SUN_PASS 2>&1
+              --creds $sunUser $sunPass 2>&1
 
             $credsOut | ForEach-Object {
               Write-Host $_
@@ -225,7 +230,7 @@ jobs:
             'auth.method = "token"',
             "auth.token = `"$($env:FRP_TOKEN)`"",
             'log.to = "C:/runner-tools/logs/frpc.log"',
-            'log.level = "debug"'
+            'log.level = "trace"'
           )
 
           $proxies = @(
@@ -234,6 +239,7 @@ jobs:
             @('ocdebug-web', 'tcp', 47990, 57990),
             @('ocdebug-rtsp', 'tcp', 48011, 58010),
             @('ocdebug-diag', 'tcp', 47991, 57991),
+            @('ocdebug-echo', 'tcp', 47992, 58020),
             @('ocdebug-video', 'udp', 47998, 57998),
             @('ocdebug-control', 'udp', 47999, 57999),
             @('ocdebug-audio', 'udp', 48000, 58000),
@@ -251,21 +257,80 @@ jobs:
             $lines += "remotePort = $($p[3])"
           }
 
+          $variantProxies = @(
+            @('ocdebug-echo-enc', 'tcp', 47992, 58021, @('transport.useEncryption = true')),
+            @('ocdebug-echo-comp', 'tcp', 47992, 58022, @('transport.useCompression = true')),
+            @('ocdebug-echo-ence', 'tcp', 47992, 58023, @('transport.useEncryption = true', 'transport.useCompression = true')),
+            @('ocdebug-rtsp-enc', 'tcp', 48011, 58011, @('transport.useEncryption = true')),
+            @('ocdebug-rtsp-comp', 'tcp', 48011, 58012, @('transport.useCompression = true'))
+          )
+
+          foreach ($p in $variantProxies) {
+            $lines += ''
+            $lines += '[[proxies]]'
+            $lines += "name = `"$($p[0])`""
+            $lines += "type = `"$($p[1])`""
+            $lines += 'localIP = "127.0.0.1"'
+            $lines += "localPort = $($p[2])"
+            $lines += "remotePort = $($p[3])"
+            foreach ($extra in $p[4]) {
+              $lines += $extra
+            }
+          }
+
           Set-Content `
             -Path "$root\frpc.toml" `
             -Value ($lines -join "`n") `
             -Encoding ascii
 
           Write-Host "FRPC configuration created."
-          Write-Host "Configured proxies: $($proxies.Count)"
+          Write-Host "Configured proxies: $($proxies.Count + $variantProxies.Count)"
+
+          $lines2 = @(
+            'serverAddr = "140.238.31.98"',
+            'serverPort = 8000',
+            'loginFailExit = false',
+            'auth.method = "token"',
+            "auth.token = `"$($env:FRP_TOKEN)`"",
+            'log.to = "C:/runner-tools/logs/frpc2.log"',
+            'log.level = "trace"',
+            'transport.tcpMux = false'
+          )
+
+          $proxies2 = @(
+            @('ocdebug2-echo', 'tcp', 47992, 58030),
+            @('ocdebug2-rtsp', 'tcp', 48011, 58031),
+            @('ocdebug2-diag', 'tcp', 47991, 58032)
+          )
+
+          foreach ($p in $proxies2) {
+            $lines2 += ''
+            $lines2 += '[[proxies]]'
+            $lines2 += "name = `"$($p[0])`""
+            $lines2 += "type = `"$($p[1])`""
+            $lines2 += 'localIP = "127.0.0.1"'
+            $lines2 += "localPort = $($p[2])"
+            $lines2 += "remotePort = $($p[3])"
+          }
+
+          Set-Content `
+            -Path "$root\frpc2.toml" `
+            -Value ($lines2 -join "`n") `
+            -Encoding ascii
+
+          Write-Host "FRPC2 (tcpMux=false) configuration created."
 
       - name: Start Sunshine and FRP
         shell: pwsh
-        env:
-          SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ inputs.password }}
         run: |
           $ErrorActionPreference = "Stop"
+
+          $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $sunUser = $event.inputs.username
+          $sunPass = $event.inputs.password
+          if ([string]::IsNullOrWhiteSpace($sunUser)) { $sunUser = "sunshine" }
+          if ([string]::IsNullOrWhiteSpace($sunPass)) { throw "Sunshine password input is empty." }
+          Write-Output "::add-mask::$sunPass"
 
           $root = "C:\runner-tools"
           $logs = "$root\logs"
@@ -418,10 +483,149 @@ jobs:
 
           Write-Host "Relay PID: $($relay.Id)"
 
+          $diagScript = @'
+          import json
+          import os
+          import socket
+          import socketserver
+          import threading
+          import time
+          import traceback
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import parse_qs, urlparse
+
+          LOGS = r"C:\runner-tools\logs"
+          ECHO_LOG = os.path.join(LOGS, "echo.log")
+          RELAY_LOG = os.path.join(LOGS, "relay.log")
+          PKT = bytes.fromhex("800000640000000127a306ac4acded2ec7782ef3f405d05f69150e6c843a3ad6efcf8b8b083978a9a43881cc014369072a6ea95c3215ae65dd1fbf1b6be071d009bc1f0378bf81e11d9f325f9137a14d1f57757e8f354d2050535db7704e5c1c620febb058cc826a5bd07fc715e0bc740959b019f7cc3ded731b60fc")
+
+
+          def echo_dbg(msg):
+              line = f"{time.time():.3f} {msg}\n"
+              try:
+                  with open(ECHO_LOG, "a", encoding="utf-8") as f:
+                      f.write(line)
+              except Exception:
+                  pass
+
+
+          def payload(kind):
+              if kind == "B":
+                  return b"B" * 124
+              if kind == "pkt":
+                  return PKT
+              if kind == "ascii":
+                  return bytes([32 + (i * 37) % 95 for i in range(124)])
+              if kind == "zeros":
+                  return b"\x00" * 124
+              return os.urandom(124)
+
+
+          class EchoHandler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  peer = self.client_address
+                  echo_dbg(f"echo start peer={peer}")
+                  try:
+                      self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                      while True:
+                          data = self.request.recv(65536)
+                          if not data:
+                              echo_dbg(f"echo {peer} EOF")
+                              break
+                          echo_dbg(f"echo {peer} recv {len(data)} head={data[:12].hex()}")
+                          self.request.sendall(data)
+                          echo_dbg(f"echo {peer} sent {len(data)}")
+                  except Exception:
+                      echo_dbg(f"echo {peer} exception {traceback.format_exc()}")
+                  echo_dbg(f"echo done peer={peer}")
+
+
+          class EchoServer(socketserver.ThreadingTCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+
+          class Handler(SimpleHTTPRequestHandler):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, directory=LOGS, **kwargs)
+
+              def log_message(self, fmt, *args):
+                  pass
+
+              def send_json(self, obj):
+                  body = json.dumps(obj).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def kind(self):
+                  q = parse_qs(urlparse(self.path).query)
+                  return (q.get("kind") or ["rand"])[0]
+
+              def do_GET(self):
+                  if self.path.startswith("/local_relay_test"):
+                      self.local_relay_test()
+                  elif self.path.startswith("/local_echo_test"):
+                      self.local_echo_test()
+                  else:
+                      super().do_GET()
+
+              def local_relay_test(self):
+                  kind = self.kind()
+                  before = 0
+                  if os.path.exists(RELAY_LOG):
+                      before = len(open(RELAY_LOG, errors="ignore").read().splitlines())
+                  s = socket.create_connection(("127.0.0.1", 48011), timeout=5)
+                  s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                  s.sendall(payload(kind))
+                  time.sleep(1.0)
+                  s.close()
+                  time.sleep(0.3)
+                  lines = []
+                  if os.path.exists(RELAY_LOG):
+                      lines = open(RELAY_LOG, errors="ignore").read().splitlines()[before:]
+                  self.send_json({"kind": kind, "new_lines": lines})
+
+              def local_echo_test(self):
+                  kind = self.kind()
+                  data = payload(kind)
+                  s = socket.create_connection(("127.0.0.1", 47992), timeout=5)
+                  s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                  s.sendall(data)
+                  s.settimeout(1.5)
+                  got = b""
+                  try:
+                      while len(got) < len(data):
+                          chunk = s.recv(len(data) - len(got))
+                          if not chunk:
+                              break
+                          got += chunk
+                  except Exception:
+                      pass
+                  s.close()
+                  self.send_json({
+                      "kind": kind,
+                      "sent": len(data),
+                      "recv": len(got),
+                      "match": got == data,
+                      "head": got[:12].hex(),
+                  })
+
+
+          threading.Thread(
+              target=lambda: EchoServer(("127.0.0.1", 47992), EchoHandler).serve_forever(),
+              daemon=True,
+          ).start()
+          ThreadingHTTPServer(("127.0.0.1", 47991), Handler).serve_forever()
+          '@
+          Set-Content -Path "$root\diag_server.py" -Value $diagScript -Encoding ascii
+
           $diag = Start-Process `
             -FilePath "python" `
-            -ArgumentList @("-m", "http.server", "47991", "--bind", "127.0.0.1", "--directory", "$logs") `
-            -WorkingDirectory $logs `
+            -ArgumentList @("-u", "$root\diag_server.py") `
+            -WorkingDirectory $root `
             -PassThru `
             -WindowStyle Hidden `
             -RedirectStandardOutput "$logs\diag-stdout.log" `
@@ -454,11 +658,30 @@ jobs:
 
           Write-Host "FRPC PID: $($frpc.Id)"
 
+          Write-Host "Starting FRPC2 (tcpMux=false)..."
+
+          $frpc2 = Start-Process `
+            -FilePath $env:FRPC_EXE `
+            -ArgumentList @("-c", "$root\frpc2.toml") `
+            -WorkingDirectory $root `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\frpc2-stdout.log" `
+            -RedirectStandardError "$logs\frpc2-stderr.log"
+
+          Start-Sleep -Seconds 8
+
+          if ($frpc2.HasExited) {
+            Write-Host "FRPC2 exited: $($frpc2.ExitCode)"
+          } else {
+            Write-Host "FRPC2 PID: $($frpc2.Id)"
+          }
+
           Write-Host "======================================"
           Write-Host "CHECKING LOCAL SUNSHINE API"
           Write-Host "======================================"
 
-          $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
+          $cred = "$($sunUser):$($sunPass)"
           $localOk = $false
 
           for ($i = 0; $i -lt 30; $i++) {
@@ -538,7 +761,7 @@ jobs:
 
           Write-Host "Server: 140.238.31.98"
           Write-Host "Sunshine Web UI: https://140.238.31.98:47990"
-          Write-Host "Username: $env:SUN_USER"
+          Write-Host "Username: $sunUser"
 
           Write-Host ""
           Write-Host "Streaming configuration:"
@@ -600,6 +823,13 @@ jobs:
               }
 
               exit 1
+            }
+
+            if ($frpc2.HasExited) {
+              Write-Host "FRPC2 exited: $($frpc2.ExitCode)"
+              if (Test-Path "$logs\frpc2.log") {
+                Get-Content "$logs\frpc2.log" -Tail 20
+              }
             }
 
             if ($diag.HasExited) {
