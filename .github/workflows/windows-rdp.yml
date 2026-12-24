@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Enable RDP and start EU tunnel
+      - name: Enable RDP and start OpenPort tunnel
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -102,7 +102,6 @@ jobs:
           Write-Host "RDP listener is up on port 3389."
 
           Write-Host "Disabling sleep, display timeout, and screen lock..."
-
           powercfg /change standby-timeout-ac 0
           powercfg /change monitor-timeout-ac 0
           powercfg /change hibernate-timeout-ac 0
@@ -143,140 +142,210 @@ jobs:
             -WindowStyle Hidden
           Write-Host "Keep-awake PID: $($keepAwake.Id)"
 
-          Write-Host "Locating OpenSSH client..."
-          $ssh = $null
-          $sshCommand = Get-Command ssh.exe -ErrorAction SilentlyContinue
-          if ($sshCommand) { $ssh = $sshCommand.Source }
-          $sshCandidates = @(
-            "$env:SystemRoot\System32\OpenSSH\ssh.exe",
-            "C:\Program Files\Git\usr\bin\ssh.exe"
-          )
-          if (-not $ssh) {
-            foreach ($candidate in $sshCandidates) {
-              if (Test-Path $candidate) { $ssh = $candidate; break }
-            }
+          Write-Host "Downloading OpenPort core..."
+          $coreExe = "$root\openport-core.exe"
+          Invoke-WebRequest `
+            -Uri "https://openport.pw/client/openport-core.exe" `
+            -OutFile $coreExe `
+            -TimeoutSec 60 `
+            -UseBasicParsing
+          Unblock-File -Path $coreExe -ErrorAction SilentlyContinue
+
+          try {
+            $sums = (Invoke-WebRequest `
+              -Uri "https://openport.pw/checksums.sha256" `
+              -TimeoutSec 30 `
+              -UseBasicParsing).Content
+            $hashLine = ($sums -split "`r?`n" | Where-Object { $_ -match 'openport-core\.exe$' } | Select-Object -First 1)
+            if (-not $hashLine) { throw "openport-core.exe checksum entry not found." }
+            $expectedHash = (($hashLine.Trim() -split '\s+')[0]).ToLower()
+            $actualHash = (Get-FileHash -Path $coreExe -Algorithm SHA256).Hash.ToLower()
+            if ($expectedHash -ne $actualHash) { throw "openport-core.exe SHA-256 mismatch." }
+            Write-Host "OpenPort core verified (SHA-256)."
+          } catch {
+            Remove-Item -Force $coreExe -ErrorAction SilentlyContinue
+            throw "Failed to verify OpenPort core: $_"
           }
-          if (-not $ssh) {
-            Write-Host "OpenSSH client not found; installing Windows OpenSSH client capability..."
+
+          $openportApi = "https://openport.pw"
+
+          function Invoke-OpenPortApi {
+            param([string]$Path, [string]$Body = "{}", [int]$TimeoutSec = 10)
+            return Invoke-RestMethod `
+              -Uri "$openportApi$Path" `
+              -Method Post `
+              -Body $Body `
+              -ContentType "application/json; charset=utf-8" `
+              -TimeoutSec $TimeoutSec
+          }
+
+          $clientId = $null
+          $clientToken = $null
+          $remotePort = $null
+          $serverHost = $null
+          $controlPort = $null
+
+          for ($attempt = 1; $attempt -le 5 -and -not $clientId; $attempt++) {
             try {
-              Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 | Out-Null
+              $reg = Invoke-OpenPortApi -Path "/api/register" -Body "{}" -TimeoutSec 15
+              if ($reg.status -eq "ok" -and $reg.client_id -and $reg.token -and $reg.remote_port) {
+                $clientId = [string]$reg.client_id
+                $clientToken = [string]$reg.token
+                $remotePort = [int]$reg.remote_port
+                Write-Output "::add-mask::$clientToken"
+                Write-Host "OpenPort account registered (unique port $remotePort)."
+              } else {
+                Write-Host "OpenPort register attempt $attempt returned unexpected status: $($reg.status)"
+              }
             } catch {
-              Write-Host "OpenSSH capability install failed: $_"
+              Write-Host "OpenPort register attempt $attempt failed: $($_.Exception.Message)"
             }
-            foreach ($candidate in $sshCandidates) {
-              if (Test-Path $candidate) { $ssh = $candidate; break }
+            if (-not $clientId) { Start-Sleep -Seconds 3 }
+          }
+          if (-not $clientId) { throw "OpenPort registration failed." }
+
+          $connectBody = @{
+            client_id = $clientId
+            token = $clientToken
+            protocol = "tcp"
+            local_port = 3389
+          } | ConvertTo-Json -Compress
+          $connectAttempts = 0
+          while (-not $serverHost -and $connectAttempts -lt 5) {
+            $connectAttempts++
+            try {
+              $conn = Invoke-OpenPortApi -Path "/api/connect" -Body $connectBody -TimeoutSec 15
+              if ($conn.status -eq "ok" -and $conn.remote_port -and $conn.control_port) {
+                $remotePort = [int]$conn.remote_port
+                $controlPort = [int]$conn.control_port
+                $serverHost = if ($conn.server_host) { [string]$conn.server_host } else { "openport.pw" }
+              } else {
+                Write-Host "OpenPort connect attempt $connectAttempts returned status: $($conn.status)"
+              }
+            } catch {
+              Write-Host "OpenPort connect attempt $connectAttempts failed: $($_.Exception.Message)"
             }
+            if (-not $serverHost) { Start-Sleep -Seconds 3 }
           }
-          if (-not $ssh) {
-            throw "OpenSSH client (ssh.exe) not found."
-          }
-          Write-Host "SSH client: $ssh"
+          if (-not $serverHost) { throw "OpenPort connect failed." }
 
-          $tunnelHost = "eu.a.pinggy.io"
-          $tunnelSshPort = 443
-          $tunnelAttempt = 0
-          $qwinsta = "$env:SystemRoot\System32\qwinsta.exe"
+          $configPath = "$root\openport-rdp.toml"
+          $configLines = @(
+            '[client]',
+            "remote_addr = `"$($serverHost):$($controlPort)`"",
+            'heartbeat_timeout = 40',
+            '',
+            '[client.transport]',
+            'type = "tcp"',
+            '[client.transport.tcp]',
+            'nodelay = true',
+            'keepalive_secs = 20',
+            'keepalive_interval = 5',
+            '',
+            "[client.services.$clientId]",
+            'type = "tcp"',
+            "token = `"$clientToken`"",
+            'local_addr = "127.0.0.1:3389"',
+            'nodelay = true'
+          )
+          Set-Content -Path $configPath -Value $configLines -Encoding ascii
 
-          function Stop-TunnelProcess {
-            param($Tunnel)
-            if ($Tunnel -and $Tunnel.Process -and -not $Tunnel.Process.HasExited) {
-              try { Stop-Process -Id $Tunnel.Process.Id -Force -ErrorAction SilentlyContinue } catch {}
-            }
-          }
-
-          function Start-PinggyTunnel {
-            param([int]$LocalPort = 3389)
-            $script:tunnelAttempt++
-            $attempt = $script:tunnelAttempt
-            $outFile = "$logs\pinggy-$attempt.out"
-            $errFile = "$logs\pinggy-$attempt.err"
-            $knownHosts = "$root\pinggy-known-hosts-$attempt"
-            Remove-Item -Force $outFile, $errFile, $knownHosts -ErrorAction SilentlyContinue
-
-            $argList = @(
-              "-T",
-              "-p", "$tunnelSshPort",
-              "-o", "StrictHostKeyChecking=no",
-              "-o", "UserKnownHostsFile=$knownHosts",
-              "-o", "LogLevel=ERROR",
-              "-o", "BatchMode=yes",
-              "-o", "ConnectTimeout=10",
-              "-o", "ServerAliveInterval=30",
-              "-o", "ServerAliveCountMax=3",
-              "-o", "ExitOnForwardFailure=yes",
-              "-R", "0:127.0.0.1:$LocalPort",
-              "tcp@$tunnelHost"
-            )
-
+          $coreAttempt = 0
+          function Start-OpenPortCore {
+            $script:coreAttempt++
+            $coreOut = "$logs\openport-$($script:coreAttempt).out"
+            $coreErr = "$logs\openport-$($script:coreAttempt).err"
+            Remove-Item -Force $coreOut, $coreErr -ErrorAction SilentlyContinue
             $proc = Start-Process `
-              -FilePath $ssh `
-              -ArgumentList $argList `
+              -FilePath $coreExe `
+              -ArgumentList @($configPath) `
               -PassThru `
               -WindowStyle Hidden `
-              -RedirectStandardOutput $outFile `
-              -RedirectStandardError $errFile
-
-            $endpointHost = $null
-            $endpointPort = $null
-            for ($i = 0; $i -lt 40; $i++) {
-              Start-Sleep -Milliseconds 500
-              $text = ""
-              foreach ($file in @($outFile, $errFile)) {
-                try {
-                  if (Test-Path $file) {
-                    $text += (Get-Content -Raw $file -ErrorAction SilentlyContinue)
-                  }
-                } catch {}
-              }
-              $match = [regex]::Match($text, 'tcp://([A-Za-z0-9.-]+):(\d+)')
-              if ($match.Success) {
-                $endpointHost = $match.Groups[1].Value
-                $endpointPort = [int]$match.Groups[2].Value
-                break
-              }
-              if ($proc.HasExited) { break }
-            }
-
-            if (-not $endpointHost -or -not $endpointPort) {
-              $outputTail = ""
-              foreach ($file in @($outFile, $errFile)) {
-                try {
-                  if (Test-Path $file) {
-                    $outputTail += "`n--- $file ---`n" + (Get-Content -Raw $file -ErrorAction SilentlyContinue)
-                  }
-                } catch {}
-              }
-              if (-not $proc.HasExited) {
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
-              }
-              Write-Host "Pinggy tunnel attempt $attempt failed.$outputTail"
-              return $null
-            }
-
+              -RedirectStandardOutput $coreOut `
+              -RedirectStandardError $coreErr
             return [pscustomobject]@{
               Process = $proc
-              Host = $endpointHost
-              Port = $endpointPort
-              Started = Get-Date
-              OutFile = $outFile
-              ErrFile = $errFile
+              OutFile = $coreOut
+              ErrFile = $coreErr
+            }
+          }
+
+          function Show-CoreLogs {
+            param($Core)
+            foreach ($file in @($Core.OutFile, $Core.ErrFile)) {
+              try {
+                if (Test-Path $file) {
+                  $tail = Get-Content -Path $file -Tail 5 -ErrorAction SilentlyContinue
+                  if ($tail) {
+                    Write-Host "--- $file ---"
+                    Write-Host ($tail -join "`n")
+                  }
+                }
+              } catch {}
+            }
+          }
+
+          function Test-PublicRdp {
+            param([string]$HostName, [int]$Port)
+            $client = $null
+            try {
+              $client = New-Object System.Net.Sockets.TcpClient
+              $async = $client.BeginConnect($HostName, $Port, $null, $null)
+              if (-not ($async.AsyncWaitHandle.WaitOne(4000) -and $client.Connected)) {
+                return $false
+              }
+              $stream = $client.GetStream()
+              $stream.ReadTimeout = 4000
+              $stream.WriteTimeout = 4000
+              $request = [byte[]]@(
+                0x03, 0x00, 0x00, 0x13,
+                0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00
+              )
+              $stream.Write($request, 0, $request.Length)
+              $stream.Flush()
+              $buffer = New-Object byte[] 128
+              $count = 0
+              $deadline = (Get-Date).AddSeconds(4)
+              while ($count -lt 4 -and (Get-Date) -lt $deadline) {
+                $read = $stream.Read($buffer, $count, $buffer.Length - $count)
+                if ($read -le 0) { break }
+                $count += $read
+              }
+              if ($count -ge 4 -and $buffer[0] -eq 0x03) {
+                $tpktLength = ([int]$buffer[2] -shl 8) -bor [int]$buffer[3]
+                while ($count -lt $tpktLength -and $count -lt $buffer.Length -and (Get-Date) -lt $deadline) {
+                  $read = $stream.Read($buffer, $count, [Math]::Min($buffer.Length - $count, $tpktLength - $count))
+                  if ($read -le 0) { break }
+                  $count += $read
+                }
+                if ($tpktLength -ge 11 -and $count -ge 11 -and $buffer[5] -eq 0xD0) {
+                  $hex = ($buffer[0..([Math]::Min($count - 1, 23))] | ForEach-Object { $_.ToString("X2") }) -join " "
+                  Write-Host "RDP negotiation through public tunnel OK ($count bytes): $hex"
+                  return $true
+                }
+              }
+              return $false
+            } catch {
+              return $false
+            } finally {
+              if ($client) { try { $client.Close() } catch {} }
             }
           }
 
           function Show-RdpReady {
-            param($Tunnel, [string]$Title = "PUBLIC WINDOWS RDP READY")
-            $address = "$($Tunnel.Host):$($Tunnel.Port)"
+            param([string]$Title = "PUBLIC WINDOWS RDP READY")
+            $address = "$($serverHost):$($remotePort)"
             Write-Host "======================================"
             Write-Host $Title
             Write-Host "======================================"
             Write-Host "RDP_ADDRESS=$address"
-            Write-Host "Server: $($Tunnel.Host)"
-            Write-Host "Port: $($Tunnel.Port)"
+            Write-Host "Server: $serverHost"
+            Write-Host "Port: $remotePort"
             Write-Host "Username: $rdpUser"
             Write-Host "Password: use the password input for this workflow (not printed)."
-            Write-Host "Relay: Pinggy Europe (Paris, France) - TCP tunnel."
-            Write-Host "Free tunnel expires every 60 minutes; a fresh address is printed here automatically."
-            Write-Host "Closing the RDP session ends this Actions job automatically."
+            Write-Host "Relay: OpenPort free TCP tunnel (Moscow, Russia) - unique public port per run."
+            Write-Host "Closing the RDP session ends this Actions job automatically (~30 seconds)."
             Write-Host "======================================"
             Write-Host "::notice title=RDP Address::$address (username: $rdpUser)"
           }
@@ -301,147 +370,133 @@ jobs:
             return $false
           }
 
-          function Test-PublicEndpoint {
-            param($Tunnel)
-            for ($i = 0; $i -lt 10; $i++) {
-              $client = $null
-              try {
-                $client = New-Object System.Net.Sockets.TcpClient
-                $async = $client.BeginConnect($Tunnel.Host, $Tunnel.Port, $null, $null)
-                if ($async.AsyncWaitHandle.WaitOne(2000) -and $client.Connected) {
-                  $client.Close()
-                  return $true
-                }
-              } catch {
-              } finally {
-                if ($client) { try { $client.Close() } catch {} }
-              }
-              Start-Sleep -Seconds 1
+          $qwinsta = "$env:SystemRoot\System32\qwinsta.exe"
+
+          Write-Host "Starting OpenPort tunnel..."
+          $core = $null
+          for ($attempt = 1; $attempt -le 5 -and -not $core; $attempt++) {
+            $candidate = Start-OpenPortCore
+            Start-Sleep -Seconds 2
+            if ($candidate.Process.HasExited) {
+              Write-Host "OpenPort core start attempt $attempt failed (exit $($candidate.Process.ExitCode))."
+              Show-CoreLogs -Core $candidate
+            } else {
+              $core = $candidate
             }
-            return $false
+          }
+          if (-not $core) {
+            try {
+              $releaseBody = @{ client_id = $clientId; token = $clientToken } | ConvertTo-Json -Compress
+              Invoke-OpenPortApi -Path "/api/release" -Body $releaseBody -TimeoutSec 4 | Out-Null
+            } catch {}
+            throw "OpenPort tunnel process failed to start."
           }
 
-          Write-Host "Starting Pinggy TCP tunnel (Europe/Paris relay)..."
-          $currentTunnel = $null
-          while (-not $currentTunnel) {
-            $currentTunnel = Start-PinggyTunnel -LocalPort 3389
-            if (-not $currentTunnel) { Start-Sleep -Seconds 4 }
+          $rdpReady = $false
+          for ($i = 0; $i -lt 15 -and -not $core.Process.HasExited; $i++) {
+            if (Test-PublicRdp -HostName $serverHost -Port $remotePort) {
+              $rdpReady = $true
+              break
+            }
+            Start-Sleep -Seconds 1
           }
-          Show-RdpReady -Tunnel $currentTunnel
-
-          try {
-            $dns = [System.Net.Dns]::GetHostAddresses($currentTunnel.Host) |
-              ForEach-Object { $_.IPAddressToString } |
-              Select-Object -Unique
-            Write-Host "Tunnel DNS: $($currentTunnel.Host) -> $($dns -join ', ')"
-          } catch {
-            Write-Host "Tunnel DNS lookup failed: $_"
-          }
-          if (Test-PublicEndpoint -Tunnel $currentTunnel) {
-            Write-Host "Public endpoint reachable."
+          if ($rdpReady) {
+            Write-Host "Public RDP endpoint is reachable through the tunnel."
           } else {
-            Write-Host "Warning: public endpoint did not accept a test TCP connection yet."
+            Write-Host "Warning: public RDP check did not succeed yet; tunnel will keep retrying."
           }
+          Show-RdpReady
 
           $start = Get-Date
           $lastLog = Get-Date
-          $previousTunnel = $null
+          $lastHeartbeat = Get-Date
           $rdpConnectedOnce = $false
           $disconnectedSince = $null
-          $graceUntil = $null
-          $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
 
-          while ($true) {
-            Start-Sleep -Seconds 5
-            $now = Get-Date
+          try {
+            while ($true) {
+              Start-Sleep -Seconds 5
+              $now = Get-Date
 
-            if ($keepAwake.HasExited) {
-              $keepAwake = Start-Process `
-                -FilePath "powershell" `
-                -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
-                -PassThru `
-                -WindowStyle Hidden
-              Write-Host "$($now.ToString('o')) Restarted keep-awake PID: $($keepAwake.Id)"
-            }
-
-            if ($previousTunnel) {
-              $oldExpired = $previousTunnel.Process.HasExited
-              $oldTooOld = ((Get-Date) - $previousTunnel.Started).TotalMinutes -ge 62
-              if ($oldExpired -or $oldTooOld) {
-                if (-not $oldExpired) { Stop-TunnelProcess $previousTunnel }
-                Write-Host "$((Get-Date).ToString('o')) Previous tunnel ended; current RDP address: $($currentTunnel.Host):$($currentTunnel.Port)"
-                $previousTunnel = $null
+              if (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 15) {
+                $lastHeartbeat = Get-Date
+                try {
+                  $hbBody = @{ client_id = $clientId; token = $clientToken } | ConvertTo-Json -Compress
+                  Invoke-OpenPortApi -Path "/api/heartbeat" -Body $hbBody -TimeoutSec 4 | Out-Null
+                } catch {}
               }
-            }
 
-            if ($currentTunnel.Process.HasExited) {
-              $exitCode = $currentTunnel.Process.ExitCode
-              Write-Host "$($now.ToString('o')) Tunnel disconnected (exit $exitCode). Reconnecting..."
-              $currentTunnel = $null
-              if ($previousTunnel -and -not $previousTunnel.Process.HasExited) {
-                $currentTunnel = $previousTunnel
-                $previousTunnel = $null
-                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
-                Show-RdpReady -Tunnel $currentTunnel -Title "RDP ENDPOINT ACTIVE"
-              } else {
-                $newTunnel = $null
-                while (-not $newTunnel) {
-                  $newTunnel = Start-PinggyTunnel -LocalPort 3389
-                  if (-not $newTunnel) { Start-Sleep -Seconds 4 }
+              if ($keepAwake.HasExited) {
+                $keepAwake = Start-Process `
+                  -FilePath "powershell" `
+                  -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
+                  -PassThru `
+                  -WindowStyle Hidden
+                Write-Host "$($now.ToString('o')) Restarted keep-awake PID: $($keepAwake.Id)"
+              }
+
+              if (-not $core -or $core.Process.HasExited) {
+                $exitCode = if ($core) { $core.Process.ExitCode } else { "none" }
+                Write-Host "$($now.ToString('o')) OpenPort core exited (exit $exitCode). Restarting..."
+                if ($core) { Show-CoreLogs -Core $core }
+                try {
+                  $candidate = Start-OpenPortCore
+                  Start-Sleep -Seconds 2
+                  if ($candidate.Process.HasExited) {
+                    Write-Host "$((Get-Date).ToString('o')) OpenPort restart failed (exit $($candidate.Process.ExitCode))."
+                    Show-CoreLogs -Core $candidate
+                    $core = $candidate
+                  } else {
+                    $core = $candidate
+                    Write-Host "$((Get-Date).ToString('o')) OpenPort tunnel process restarted (PID $($core.Process.Id)); address unchanged: ${serverHost}:${remotePort}"
+                  }
+                } catch {
+                  Write-Host "$((Get-Date).ToString('o')) OpenPort restart error: $($_.Exception.Message)"
+                  $core = $null
                 }
-                $currentTunnel = $newTunnel
-                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
-                $graceUntil = (Get-Date).AddMinutes(4)
-                Show-RdpReady -Tunnel $currentTunnel -Title "NEW RDP ENDPOINT (TUNNEL RECONNECTED)"
               }
-            } elseif (-not $previousTunnel -and (Get-Date) -ge $nextRefreshCheck) {
-              Write-Host "$((Get-Date).ToString('o')) Refreshing Pinggy tunnel before the 60-minute expiry..."
-              $newTunnel = Start-PinggyTunnel -LocalPort 3389
-              if ($newTunnel) {
-                $previousTunnel = $currentTunnel
-                $currentTunnel = $newTunnel
-                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
-                $graceUntil = $previousTunnel.Started.AddMinutes(63)
-                Show-RdpReady -Tunnel $currentTunnel -Title "NEW RDP ENDPOINT (HOURLY REFRESH - OLD ADDRESS EXPIRES SOON)"
-                Write-Host "Old address $($previousTunnel.Host):$($previousTunnel.Port) stays up until Pinggy expires it (~60 min). Then reconnect using the new address above."
-              } else {
-                Write-Host "Tunnel refresh attempt failed; retrying shortly."
-                $nextRefreshCheck = (Get-Date).AddSeconds(20)
-              }
-            }
 
-            $active = Test-RdpSessionActive
-            if ($active) {
-              if (-not $rdpConnectedOnce) {
-                Write-Host "$((Get-Date).ToString('o')) RDP session connected."
-                $rdpConnectedOnce = $true
+              $active = Test-RdpSessionActive
+              if ($active) {
+                if (-not $rdpConnectedOnce) {
+                  Write-Host "$((Get-Date).ToString('o')) RDP session connected."
+                  $rdpConnectedOnce = $true
+                }
+                $disconnectedSince = $null
+              } elseif ($rdpConnectedOnce) {
+                if (-not $disconnectedSince) {
+                  $disconnectedSince = Get-Date
+                  Write-Host "$((Get-Date).ToString('o')) RDP session is no longer active; waiting for reconnect or shutdown..."
+                }
+                if (((Get-Date) - $disconnectedSince).TotalSeconds -ge 30) {
+                  Write-Host "$((Get-Date).ToString('o')) RDP session closed; stopping job."
+                  break
+                }
               }
-              $disconnectedSince = $null
-            } elseif ($rdpConnectedOnce) {
-              if (-not $disconnectedSince) {
-                $disconnectedSince = Get-Date
-                Write-Host "$((Get-Date).ToString('o')) RDP session is no longer active; waiting for reconnect or shutdown..."
-              }
-              $timeoutSeconds = 30
-              if ($graceUntil -and (Get-Date) -lt $graceUntil) { $timeoutSeconds = 180 }
-              if (((Get-Date) - $disconnectedSince).TotalSeconds -ge $timeoutSeconds) {
-                Write-Host "$((Get-Date).ToString('o')) RDP session closed; stopping job."
-                break
-              }
-            }
 
-            if (((Get-Date) - $lastLog).TotalSeconds -ge 120) {
-              $lastLog = Get-Date
-              $mins = [int]((Get-Date) - $start).TotalMinutes
-              $state = if ($active) { "active" } elseif ($rdpConnectedOnce) { "disconnected-waiting" } else { "waiting-for-first-login" }
-              Write-Host "$((Get-Date).ToString('o')) RDP alive ${mins}m; state: $state; address: $($currentTunnel.Host):$($currentTunnel.Port); tunnel PID: $($currentTunnel.Process.Id)"
+              if (((Get-Date) - $lastLog).TotalSeconds -ge 120) {
+                $lastLog = Get-Date
+                $mins = [int]((Get-Date) - $start).TotalMinutes
+                $state = if ($active) { "active" } elseif ($rdpConnectedOnce) { "disconnected-waiting" } else { "waiting-for-first-login" }
+                Write-Host "$((Get-Date).ToString('o')) RDP alive ${mins}m; state: $state; address: ${serverHost}:${remotePort}; core PID: $($core.Process.Id)"
+              }
             }
+          } finally {
+            if ($core -and $core.Process -and -not $core.Process.HasExited) {
+              try { Stop-Process -Id $core.Process.Id -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($keepAwake -and -not $keepAwake.HasExited) {
+              try { Stop-Process -Id $keepAwake.Id -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            try {
+              $releaseBody = @{ client_id = $clientId; token = $clientToken } | ConvertTo-Json -Compress
+              Invoke-OpenPortApi -Path "/api/release" -Body $releaseBody -TimeoutSec 4 | Out-Null
+              Write-Host "OpenPort tunnel released."
+            } catch {
+              Write-Host "OpenPort release request failed (not fatal)."
+            }
+            Remove-Item -Force $configPath -ErrorAction SilentlyContinue
           }
 
-          Stop-TunnelProcess $currentTunnel
-          Stop-TunnelProcess $previousTunnel
-          if ($keepAwake -and -not $keepAwake.HasExited) {
-            Stop-Process -Id $keepAwake.Id -Force -ErrorAction SilentlyContinue
-          }
           Write-Host "RDP session ended; workflow exiting."
           exit 0
