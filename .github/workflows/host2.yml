@@ -1,0 +1,191 @@
+name: host2
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  host:
+    runs-on: macos-26-intel
+    timeout-minutes: 185
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Restore build snapshot
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /Users/runner/gd/native2
+          python3 - <<'PY' || true
+          import json, os, subprocess, sys, urllib.request
+          repo = os.environ["GH_REPO"]; tok = os.environ["GH_TOKEN"]
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/%s/releases/tags/buildcache" % repo,
+                  headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json",
+                           "User-Agent": "native2-restore"})
+              rel = json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+          except Exception as e:
+              print("no buildcache snapshot yet:", e); sys.exit(0)
+          url = None
+          for a in rel.get("assets", []):
+              if a.get("name") == "native2.tgz":
+                  url = a["url"]
+          if not url:
+              print("no native2.tgz asset"); sys.exit(0)
+          r = subprocess.run(["curl", "-fsSL", "-H", "Authorization: Bearer " + tok,
+                              "-H", "Accept: application/octet-stream",
+                              "-o", "/tmp/native2.tgz", url])
+          if r.returncode != 0:
+              print("download failed"); sys.exit(0)
+          r = subprocess.run(["tar", "xzf", "/tmp/native2.tgz", "-C", "/Users/runner/gd/native2"])
+          print("restore tar rc", r.returncode)
+          PY
+          echo "native2 entries: $(ls /Users/runner/gd/native2 2>/dev/null | tr '\n' ' ')"
+      - name: Start SSH + tunnels + live server
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          LIVE_TOKEN: ${{ secrets.LIVE_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" > "$HOME/.gh_token"
+          chmod 600 "$HOME/.gh_token"
+          PUBKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOrqlZwPmJf9+4nbUG8rf44bqXZCoUp2v4NoYsfJyPeb opencode-phone@buildhost'
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$PUBKEY" > "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+            sudo /usr/bin/ssh-keygen -q -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ''
+          fi
+          sudo tee /etc/ssh/sshd_config_buildhost >/dev/null <<'SSHDCONF'
+          Port 2222
+          ListenAddress 127.0.0.1
+          AddressFamily inet
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          PidFile /var/run/sshd-buildhost.pid
+          PubkeyAuthentication yes
+          AuthorizedKeysFile .ssh/authorized_keys
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitEmptyPasswords no
+          UsePAM yes
+          PermitRootLogin no
+          AllowUsers runner
+          StrictModes yes
+          LoginGraceTime 30
+          ClientAliveInterval 30
+          ClientAliveCountMax 3
+          TCPKeepAlive yes
+          MaxStartups 10:30:60
+          AllowAgentForwarding no
+          AllowTcpForwarding no
+          X11Forwarding no
+          PermitTunnel no
+          SSHDCONF
+          sudo chown root:wheel /etc/ssh/sshd_config_buildhost
+          sudo chmod 600 /etc/ssh/sshd_config_buildhost
+          sudo /usr/sbin/sshd -t -f /etc/ssh/sshd_config_buildhost
+          sudo rm -f /var/run/sshd-buildhost.pid
+          sudo /usr/sbin/sshd -f /etc/ssh/sshd_config_buildhost
+          sleep 2
+          nc -z -w 3 127.0.0.1 2222
+          echo "sshd listening on 127.0.0.1:2222"
+          nohup /usr/bin/python3 tools/tunnel.py > /tmp/tunnel.log 2>&1 &
+          echo $! > "$HOME/tunnel.pid"
+          # Persistent FreeFrp relay (primary address for macssh)
+          mkdir -p "$HOME/moonlight-public"
+          cd "$HOME/moonlight-public"
+          case "$(uname -m)" in
+            arm64) FRP_ARCH=arm64 ;;
+            *) FRP_ARCH=amd64 ;;
+          esac
+          if [ ! -x frpc ]; then
+            curl -fL --retry 3 -o frpc.tar.gz "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_darwin_${FRP_ARCH}.tar.gz"
+            tar xzf frpc.tar.gz --strip-components=1 "frp_0.68.0_darwin_${FRP_ARCH}/frpc"
+            chmod +x frpc
+            rm -f frpc.tar.gz
+          fi
+          cat > frpc.toml <<'FRPC'
+          serverAddr = "140.238.31.98"
+          serverPort = 8000
+          auth.method = "token"
+          auth.token = "public.freefrp.com"
+          log.to = "/tmp/frpc-public.log"
+          log.level = "debug"
+          loginFailExit = false
+
+          [[proxies]]
+          name = "sunshine-ssh15"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 2222
+          remotePort = 22222
+          FRPC
+          sed -i '' 's/^          //' frpc.toml
+          printf '#!/bin/bash\nwhile true; do "%s/frpc" -c "%s/frpc.toml" >>/tmp/frpc-stdout.log 2>&1; sleep 3; done\n' "$HOME/moonlight-public" "$HOME/moonlight-public" > supervise_frpc.sh
+          nohup bash supervise_frpc.sh >/tmp/frpc-supervisor.out 2>&1 &
+          echo $! > "$HOME/frpc.pid"
+          sw_vers
+          uname -m
+          # live.py HTTP control server + Cloudflare quick tunnel
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/cf.tgz "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${FRP_ARCH}.tgz" || true
+          if [ -s /tmp/cf.tgz ]; then tar xzf /tmp/cf.tgz -C /tmp 2>/dev/null || true; fi
+          chmod +x /tmp/cloudflared 2>/dev/null || true
+          nohup /usr/bin/python3 tools/live.py > /tmp/live.log 2>&1 &
+          echo $! > "$HOME/live.pid"
+          LAST_URL=""
+          start_cf() {
+            : > /tmp/cf.log
+            /tmp/cloudflared tunnel --url http://127.0.0.1:8090 --no-autoupdate --protocol http2 > /tmp/cf.log 2>&1 &
+            CF_PID=$!
+            URL=""
+            for i in $(seq 1 45); do
+              sleep 2
+              URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+              [ -n "$URL" ] && break
+              kill -0 "$CF_PID" 2>/dev/null || break
+            done
+            if [ -n "$URL" ] && [ "$URL" != "$LAST_URL" ]; then
+              LAST_URL="$URL"
+              echo "LIVE_URL=$URL"
+              python3 tools/pubfile.py live_url.txt "$URL" || true
+            fi
+          }
+          start_cf
+          # Supervisor loop (keeps step alive; restarts tunnels/live server; periodic snapshot)
+          LAST_SNAP=$(date +%s)
+          while true; do
+            if ! kill -0 $(cat "$HOME/tunnel.pid" 2>/dev/null) 2>/dev/null; then
+              nohup /usr/bin/python3 tools/tunnel.py >> /tmp/tunnel.log 2>&1 &
+              echo $! > "$HOME/tunnel.pid"
+            fi
+            if [ -n "$CF_PID" ] && ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "restarting cloudflared $(date -u)"
+              sleep 2
+              start_cf
+            fi
+            if ! kill -0 $(cat "$HOME/live.pid" 2>/dev/null) 2>/dev/null; then
+              echo "restarting live.py $(date -u)"
+              nohup /usr/bin/python3 tools/live.py >> /tmp/live.log 2>&1 &
+              echo $! > "$HOME/live.pid"
+            fi
+            NOW=$(date +%s)
+            if [ $((NOW-LAST_SNAP)) -ge 1200 ]; then
+              LAST_SNAP=$NOW
+              python3 "$GITHUB_WORKSPACE/tools/snap.py" >> /tmp/snap.log 2>&1 || true
+            fi
+            sleep 8
+          done
+      - name: Save snapshot
+        if: always()
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/snap.py || true
