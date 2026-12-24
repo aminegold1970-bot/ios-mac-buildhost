@@ -331,6 +331,44 @@ jobs:
 
           Write-Host "Sunshine PID: $($sun.Id)"
 
+          Write-Host "Disabling sleep, display timeout, and screen lock..."
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /change disk-timeout-ac 0
+          powercfg /hibernate off 2>$null
+
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveTimeOut' -Value '0'
+          New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'InactivityTimeoutSecs' -Value 0
+
+          $keepAwakeScript = @'
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class SleepGuard {
+            [DllImport("kernel32.dll", SetLastError=true)]
+            public static extern uint SetThreadExecutionState(uint esFlags);
+            public static void KeepAwake() {
+              SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002);
+            }
+          }
+          "@
+          while ($true) {
+            [SleepGuard]::KeepAwake()
+            Start-Sleep -Seconds 60
+          }
+          '@
+          Set-Content -Path "$root\keepawake.ps1" -Value $keepAwakeScript -Encoding ascii
+          $keepAwake = Start-Process `
+            -FilePath "powershell" `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
+            -PassThru `
+            -WindowStyle Hidden
+          Write-Host "Keep-awake PID: $($keepAwake.Id)"
+
           Write-Host "Starting FRPC..."
 
           $frpc = Start-Process `
@@ -476,6 +514,15 @@ jobs:
               }
 
               exit 1
+            }
+
+            if ($keepAwake.HasExited) {
+              $keepAwake = Start-Process `
+                -FilePath "powershell" `
+                -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
+                -PassThru `
+                -WindowStyle Hidden
+              Write-Host "Restarted keep-awake PID: $($keepAwake.Id)"
             }
 
             if ($frpc.HasExited) {

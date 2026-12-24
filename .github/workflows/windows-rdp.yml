@@ -1,0 +1,243 @@
+name: windows-rdp
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: Windows RDP username
+        required: false
+        default: runneradmin
+      password:
+        description: Windows RDP password
+        required: false
+        default: goddess12
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-rdp
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Enable RDP and start FRP
+        shell: pwsh
+        env:
+          FRP_TOKEN: public.freefrp.com
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $rdpUser = $event.inputs.username
+          $rdpPass = $event.inputs.password
+          if ([string]::IsNullOrWhiteSpace($rdpUser)) { $rdpUser = "runneradmin" }
+          if ([string]::IsNullOrWhiteSpace($rdpPass)) { throw "RDP password input is empty." }
+          Write-Output "::add-mask::$rdpPass"
+
+          $root = "C:\runner-tools"
+          $logs = "$root\logs"
+          New-Item -ItemType Directory -Force $logs | Out-Null
+
+          Write-Host "Configuring Windows RDP..."
+
+          $securePass = ConvertTo-SecureString $rdpPass -AsPlainText -Force
+          try {
+            Set-LocalUser -Name $rdpUser -Password $securePass -PasswordNeverExpires $true
+          } catch {
+            throw "Failed to set RDP account password. Ensure the password meets Windows complexity requirements."
+          }
+          Enable-LocalUser -Name $rdpUser | Out-Null
+          try {
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $rdpUser -ErrorAction Stop
+          } catch {
+            # Already a member or already an administrator
+          }
+
+          Set-ItemProperty `
+            -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 0
+
+          Set-ItemProperty `
+            -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' `
+            -Value 0
+
+          Set-Service -Name TermService -StartupType Automatic
+          try {
+            Restart-Service -Name TermService -Force -ErrorAction Stop
+          } catch {
+            Start-Service -Name TermService
+          }
+
+          Remove-NetFirewallRule `
+            -DisplayName "Public RDP 3389" `
+            -ErrorAction SilentlyContinue
+
+          New-NetFirewallRule `
+            -DisplayName "Public RDP 3389" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -Action Allow | Out-Null
+
+          $listening = $false
+          for ($i = 0; $i -lt 15; $i++) {
+            $conn = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+            if ($conn) {
+              $listening = $true
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $listening) {
+            throw "RDP listener did not start on port 3389."
+          }
+          Write-Host "RDP listener is up on port 3389."
+
+          Write-Host "Disabling sleep, display timeout, and screen lock..."
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /change disk-timeout-ac 0
+          powercfg /hibernate off 2>$null
+
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveActive' -Value '0'
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'ScreenSaveTimeOut' -Value '0'
+          New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'InactivityTimeoutSecs' -Value 0
+
+          $keepAwakeScript = @'
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class SleepGuard {
+            [DllImport("kernel32.dll", SetLastError=true)]
+            public static extern uint SetThreadExecutionState(uint esFlags);
+            public static void KeepAwake() {
+              SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002);
+            }
+          }
+          "@
+          while ($true) {
+            [SleepGuard]::KeepAwake()
+            Start-Sleep -Seconds 60
+          }
+          '@
+          Set-Content -Path "$root\keepawake.ps1" -Value $keepAwakeScript -Encoding ascii
+          $keepAwake = Start-Process `
+            -FilePath "powershell" `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
+            -PassThru `
+            -WindowStyle Hidden
+          Write-Host "Keep-awake PID: $($keepAwake.Id)"
+
+          Write-Host "Downloading FRPC..."
+
+          curl.exe -fsSL --retry 3 --retry-delay 2 `
+            -o "$root\frp.zip" `
+            "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "FRP download failed."
+          }
+
+          Expand-Archive -Force `
+            "$root\frp.zip" `
+            "$root\frp-pkg"
+
+          $frpc = Get-ChildItem "$root\frp-pkg" `
+            -Recurse -Filter frpc.exe |
+            Select-Object -First 1
+
+          if (-not $frpc) {
+            throw "frpc.exe not found."
+          }
+
+          $proxyName = "oc-rdp-$($env:GITHUB_RUN_ID)"
+          $remotePort = 53389
+
+          $lines = @(
+            'serverAddr = "140.238.31.98"',
+            'serverPort = 8000',
+            'loginFailExit = false',
+            'auth.method = "token"',
+            "auth.token = `"$($env:FRP_TOKEN)`"",
+            'log.to = "C:/runner-tools/logs/frpc.log"',
+            'log.level = "info"',
+            '',
+            '[[proxies]]',
+            "name = `"$proxyName`"",
+            'type = "tcp"',
+            'localIP = "127.0.0.1"',
+            'localPort = 3389',
+            "remotePort = $remotePort"
+          )
+
+          Set-Content `
+            -Path "$root\frpc.toml" `
+            -Value ($lines -join "`n") `
+            -Encoding ascii
+
+          Write-Host "Starting FRPC..."
+          $frpcProc = Start-Process `
+            -FilePath $frpc.FullName `
+            -ArgumentList @("-c", "$root\frpc.toml") `
+            -WorkingDirectory $root `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\frpc-stdout.log" `
+            -RedirectStandardError "$logs\frpc-stderr.log"
+
+          Start-Sleep -Seconds 5
+          if ($frpcProc.HasExited) {
+            throw "FRPC exited unexpectedly: $($frpcProc.ExitCode)"
+          }
+
+          $pubOk = $false
+          for ($i = 0; $i -lt 10; $i++) {
+            $tcp = Test-NetConnection -ComputerName "127.0.0.1" -Port 3389 -InformationLevel Quiet
+            if ($tcp) {
+              $pubOk = $true
+              break
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          Write-Host "======================================"
+          Write-Host "PUBLIC WINDOWS RDP READY"
+          Write-Host "======================================"
+          Write-Host "Server: 140.238.31.98"
+          Write-Host "Port: $remotePort"
+          Write-Host "Username: $rdpUser"
+          Write-Host "Password: use the password set for this workflow (not printed)."
+          Write-Host "Keep this GitHub Actions job running."
+          Write-Host "======================================"
+
+          $start = Get-Date
+          while ($true) {
+            Start-Sleep -Seconds 120
+            if ($keepAwake.HasExited) {
+              $keepAwake = Start-Process `
+                -FilePath "powershell" `
+                -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
+                -PassThru `
+                -WindowStyle Hidden
+              Write-Host "Restarted keep-awake PID: $($keepAwake.Id)"
+            }
+            if ($frpcProc.HasExited) {
+              Write-Host "FRPC exited: $($frpcProc.ExitCode)"
+              if (Test-Path "$logs\frpc.log") {
+                Get-Content "$logs\frpc.log" -Tail 80
+              }
+              exit 1
+            }
+            $mins = [int]((Get-Date) - $start).TotalMinutes
+            Write-Host "$((Get-Date).ToString('o')) RDP alive ${mins}m; FRPC PID: $($frpcProc.Id)"
+          }
