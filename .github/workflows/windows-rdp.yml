@@ -15,47 +15,48 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: windows-rdp
-  cancel-in-progress: false
-
 jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 350
 
     steps:
-      - name: Enable RDP and start FRP
+      - name: Enable RDP and start EU tunnel
         shell: pwsh
-        env:
-          FRP_TOKEN: public.freefrp.com
         run: |
           $ErrorActionPreference = "Stop"
 
           $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
           $rdpUser = $event.inputs.username
           $rdpPass = $event.inputs.password
-          if ([string]::IsNullOrWhiteSpace($rdpUser)) { $rdpUser = "runneradmin" }
+          if ([string]::IsNullOrWhiteSpace($rdpUser)) { $rdpUser = "RDP" }
           if ([string]::IsNullOrWhiteSpace($rdpPass)) { throw "RDP password input is empty." }
           Write-Output "::add-mask::$rdpPass"
 
           $root = "C:\runner-tools"
           $logs = "$root\logs"
-          New-Item -ItemType Directory -Force $logs | Out-Null
+          New-Item -ItemType Directory -Force $root, $logs | Out-Null
 
           Write-Host "Configuring Windows RDP..."
 
           $securePass = ConvertTo-SecureString $rdpPass -AsPlainText -Force
+          $existingUser = Get-LocalUser -Name $rdpUser -ErrorAction SilentlyContinue
           try {
-            Set-LocalUser -Name $rdpUser -Password $securePass -PasswordNeverExpires $true
+            if ($existingUser) {
+              Set-LocalUser -Name $rdpUser -Password $securePass -PasswordNeverExpires $true
+            } else {
+              New-LocalUser -Name $rdpUser -Password $securePass -FullName $rdpUser -PasswordNeverExpires -AccountNeverExpires | Out-Null
+            }
           } catch {
-            throw "Failed to set RDP account password. Ensure the password meets Windows complexity requirements."
+            throw "Failed to create/update RDP account. Ensure the password meets Windows complexity requirements. $_"
           }
           Enable-LocalUser -Name $rdpUser | Out-Null
-          try {
-            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $rdpUser -ErrorAction Stop
-          } catch {
-            # Already a member or already an administrator
+          foreach ($group in @("Remote Desktop Users", "Administrators")) {
+            try {
+              Add-LocalGroupMember -Group $group -Member $rdpUser -ErrorAction Stop
+            } catch {
+              # Already a member or group unavailable.
+            }
           }
 
           Set-ItemProperty `
@@ -142,106 +143,305 @@ jobs:
             -WindowStyle Hidden
           Write-Host "Keep-awake PID: $($keepAwake.Id)"
 
-          Write-Host "Downloading FRPC..."
-
-          curl.exe -fsSL --retry 3 --retry-delay 2 `
-            -o "$root\frp.zip" `
-            "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "FRP download failed."
-          }
-
-          Expand-Archive -Force `
-            "$root\frp.zip" `
-            "$root\frp-pkg"
-
-          $frpc = Get-ChildItem "$root\frp-pkg" `
-            -Recurse -Filter frpc.exe |
-            Select-Object -First 1
-
-          if (-not $frpc) {
-            throw "frpc.exe not found."
-          }
-
-          $proxyName = "oc-rdp-$($env:GITHUB_RUN_ID)"
-          $remotePort = 53389
-
-          $lines = @(
-            'serverAddr = "140.238.31.98"',
-            'serverPort = 8000',
-            'loginFailExit = false',
-            'auth.method = "token"',
-            "auth.token = `"$($env:FRP_TOKEN)`"",
-            'log.to = "C:/runner-tools/logs/frpc.log"',
-            'log.level = "info"',
-            '',
-            '[[proxies]]',
-            "name = `"$proxyName`"",
-            'type = "tcp"',
-            'localIP = "127.0.0.1"',
-            'localPort = 3389',
-            "remotePort = $remotePort"
+          Write-Host "Locating OpenSSH client..."
+          $ssh = $null
+          $sshCommand = Get-Command ssh.exe -ErrorAction SilentlyContinue
+          if ($sshCommand) { $ssh = $sshCommand.Source }
+          $sshCandidates = @(
+            "$env:SystemRoot\System32\OpenSSH\ssh.exe",
+            "C:\Program Files\Git\usr\bin\ssh.exe"
           )
-
-          Set-Content `
-            -Path "$root\frpc.toml" `
-            -Value ($lines -join "`n") `
-            -Encoding ascii
-
-          Write-Host "Starting FRPC..."
-          $frpcProc = Start-Process `
-            -FilePath $frpc.FullName `
-            -ArgumentList @("-c", "$root\frpc.toml") `
-            -WorkingDirectory $root `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput "$logs\frpc-stdout.log" `
-            -RedirectStandardError "$logs\frpc-stderr.log"
-
-          Start-Sleep -Seconds 5
-          if ($frpcProc.HasExited) {
-            throw "FRPC exited unexpectedly: $($frpcProc.ExitCode)"
-          }
-
-          $pubOk = $false
-          for ($i = 0; $i -lt 10; $i++) {
-            $tcp = Test-NetConnection -ComputerName "127.0.0.1" -Port 3389 -InformationLevel Quiet
-            if ($tcp) {
-              $pubOk = $true
-              break
+          if (-not $ssh) {
+            foreach ($candidate in $sshCandidates) {
+              if (Test-Path $candidate) { $ssh = $candidate; break }
             }
-            Start-Sleep -Seconds 2
+          }
+          if (-not $ssh) {
+            Write-Host "OpenSSH client not found; installing Windows OpenSSH client capability..."
+            try {
+              Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 | Out-Null
+            } catch {
+              Write-Host "OpenSSH capability install failed: $_"
+            }
+            foreach ($candidate in $sshCandidates) {
+              if (Test-Path $candidate) { $ssh = $candidate; break }
+            }
+          }
+          if (-not $ssh) {
+            throw "OpenSSH client (ssh.exe) not found."
+          }
+          Write-Host "SSH client: $ssh"
+
+          $tunnelHost = "eu.a.pinggy.io"
+          $tunnelSshPort = 443
+          $tunnelAttempt = 0
+          $qwinsta = "$env:SystemRoot\System32\qwinsta.exe"
+
+          function Stop-TunnelProcess {
+            param($Tunnel)
+            if ($Tunnel -and $Tunnel.Process -and -not $Tunnel.Process.HasExited) {
+              try { Stop-Process -Id $Tunnel.Process.Id -Force -ErrorAction SilentlyContinue } catch {}
+            }
           }
 
-          Write-Host "======================================"
-          Write-Host "PUBLIC WINDOWS RDP READY"
-          Write-Host "======================================"
-          Write-Host "Server: 140.238.31.98"
-          Write-Host "Port: $remotePort"
-          Write-Host "Username: $rdpUser"
-          Write-Host "Password: use the password set for this workflow (not printed)."
-          Write-Host "Keep this GitHub Actions job running."
-          Write-Host "======================================"
+          function Start-PinggyTunnel {
+            param([int]$LocalPort = 3389)
+            $script:tunnelAttempt++
+            $attempt = $script:tunnelAttempt
+            $outFile = "$logs\pinggy-$attempt.out"
+            $errFile = "$logs\pinggy-$attempt.err"
+            $knownHosts = "$root\pinggy-known-hosts-$attempt"
+            Remove-Item -Force $outFile, $errFile, $knownHosts -ErrorAction SilentlyContinue
+
+            $argList = @(
+              "-T",
+              "-p", "$tunnelSshPort",
+              "-o", "StrictHostKeyChecking=no",
+              "-o", "UserKnownHostsFile=$knownHosts",
+              "-o", "LogLevel=ERROR",
+              "-o", "BatchMode=yes",
+              "-o", "ConnectTimeout=10",
+              "-o", "ServerAliveInterval=30",
+              "-o", "ServerAliveCountMax=3",
+              "-o", "ExitOnForwardFailure=yes",
+              "-R", "0:127.0.0.1:$LocalPort",
+              "tcp@$tunnelHost"
+            )
+
+            $proc = Start-Process `
+              -FilePath $ssh `
+              -ArgumentList $argList `
+              -PassThru `
+              -WindowStyle Hidden `
+              -RedirectStandardOutput $outFile `
+              -RedirectStandardError $errFile
+
+            $endpointHost = $null
+            $endpointPort = $null
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 500
+              $text = ""
+              foreach ($file in @($outFile, $errFile)) {
+                try {
+                  if (Test-Path $file) {
+                    $text += (Get-Content -Raw $file -ErrorAction SilentlyContinue)
+                  }
+                } catch {}
+              }
+              $match = [regex]::Match($text, 'tcp://([A-Za-z0-9.-]+):(\d+)')
+              if ($match.Success) {
+                $endpointHost = $match.Groups[1].Value
+                $endpointPort = [int]$match.Groups[2].Value
+                break
+              }
+              if ($proc.HasExited) { break }
+            }
+
+            if (-not $endpointHost -or -not $endpointPort) {
+              $outputTail = ""
+              foreach ($file in @($outFile, $errFile)) {
+                try {
+                  if (Test-Path $file) {
+                    $outputTail += "`n--- $file ---`n" + (Get-Content -Raw $file -ErrorAction SilentlyContinue)
+                  }
+                } catch {}
+              }
+              if (-not $proc.HasExited) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+              }
+              Write-Host "Pinggy tunnel attempt $attempt failed.$outputTail"
+              return $null
+            }
+
+            return [pscustomobject]@{
+              Process = $proc
+              Host = $endpointHost
+              Port = $endpointPort
+              Started = Get-Date
+              OutFile = $outFile
+              ErrFile = $errFile
+            }
+          }
+
+          function Show-RdpReady {
+            param($Tunnel, [string]$Title = "PUBLIC WINDOWS RDP READY")
+            $address = "$($Tunnel.Host):$($Tunnel.Port)"
+            Write-Host "======================================"
+            Write-Host $Title
+            Write-Host "======================================"
+            Write-Host "RDP_ADDRESS=$address"
+            Write-Host "Server: $($Tunnel.Host)"
+            Write-Host "Port: $($Tunnel.Port)"
+            Write-Host "Username: $rdpUser"
+            Write-Host "Password: use the password input for this workflow (not printed)."
+            Write-Host "Relay: Pinggy Europe (Paris, France) - TCP tunnel."
+            Write-Host "Free tunnel expires every 60 minutes; a fresh address is printed here automatically."
+            Write-Host "Closing the RDP session ends this Actions job automatically."
+            Write-Host "======================================"
+            Write-Host "::notice title=RDP Address::$address (username: $rdpUser)"
+          }
+
+          function Test-RdpSessionActive {
+            $lines = $null
+            try {
+              $lines = & $qwinsta 2>$null
+            } catch {
+              return $false
+            }
+            if (-not $lines) { return $false }
+            foreach ($line in $lines) {
+              if ($line -match '^\s*>?\s*(\S+)\s+(\S+)\s+(\d+)\s+(Active|Disc)\b') {
+                $sessionName = $Matches[1]
+                $sessionState = $Matches[4]
+                if ($sessionName -like 'rdp-tcp#*' -and $sessionState -eq 'Active') {
+                  return $true
+                }
+              }
+            }
+            return $false
+          }
+
+          function Test-PublicEndpoint {
+            param($Tunnel)
+            for ($i = 0; $i -lt 10; $i++) {
+              $client = $null
+              try {
+                $client = New-Object System.Net.Sockets.TcpClient
+                $async = $client.BeginConnect($Tunnel.Host, $Tunnel.Port, $null, $null)
+                if ($async.AsyncWaitHandle.WaitOne(2000) -and $client.Connected) {
+                  $client.Close()
+                  return $true
+                }
+              } catch {
+              } finally {
+                if ($client) { try { $client.Close() } catch {} }
+              }
+              Start-Sleep -Seconds 1
+            }
+            return $false
+          }
+
+          Write-Host "Starting Pinggy TCP tunnel (Europe/Paris relay)..."
+          $currentTunnel = $null
+          while (-not $currentTunnel) {
+            $currentTunnel = Start-PinggyTunnel -LocalPort 3389
+            if (-not $currentTunnel) { Start-Sleep -Seconds 4 }
+          }
+          Show-RdpReady -Tunnel $currentTunnel
+
+          try {
+            $dns = [System.Net.Dns]::GetHostAddresses($currentTunnel.Host) |
+              ForEach-Object { $_.IPAddressToString } |
+              Select-Object -Unique
+            Write-Host "Tunnel DNS: $($currentTunnel.Host) -> $($dns -join ', ')"
+          } catch {
+            Write-Host "Tunnel DNS lookup failed: $_"
+          }
+          if (Test-PublicEndpoint -Tunnel $currentTunnel) {
+            Write-Host "Public endpoint reachable."
+          } else {
+            Write-Host "Warning: public endpoint did not accept a test TCP connection yet."
+          }
 
           $start = Get-Date
+          $lastLog = Get-Date
+          $previousTunnel = $null
+          $rdpConnectedOnce = $false
+          $disconnectedSince = $null
+          $graceUntil = $null
+          $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
+
           while ($true) {
-            Start-Sleep -Seconds 120
+            Start-Sleep -Seconds 5
+            $now = Get-Date
+
             if ($keepAwake.HasExited) {
               $keepAwake = Start-Process `
                 -FilePath "powershell" `
                 -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$root\keepawake.ps1") `
                 -PassThru `
                 -WindowStyle Hidden
-              Write-Host "Restarted keep-awake PID: $($keepAwake.Id)"
+              Write-Host "$($now.ToString('o')) Restarted keep-awake PID: $($keepAwake.Id)"
             }
-            if ($frpcProc.HasExited) {
-              Write-Host "FRPC exited: $($frpcProc.ExitCode)"
-              if (Test-Path "$logs\frpc.log") {
-                Get-Content "$logs\frpc.log" -Tail 80
+
+            if ($previousTunnel) {
+              $oldExpired = $previousTunnel.Process.HasExited
+              $oldTooOld = ((Get-Date) - $previousTunnel.Started).TotalMinutes -ge 62
+              if ($oldExpired -or $oldTooOld) {
+                if (-not $oldExpired) { Stop-TunnelProcess $previousTunnel }
+                Write-Host "$((Get-Date).ToString('o')) Previous tunnel ended; current RDP address: $($currentTunnel.Host):$($currentTunnel.Port)"
+                $previousTunnel = $null
               }
-              exit 1
             }
-            $mins = [int]((Get-Date) - $start).TotalMinutes
-            Write-Host "$((Get-Date).ToString('o')) RDP alive ${mins}m; FRPC PID: $($frpcProc.Id)"
+
+            if ($currentTunnel.Process.HasExited) {
+              $exitCode = $currentTunnel.Process.ExitCode
+              Write-Host "$($now.ToString('o')) Tunnel disconnected (exit $exitCode). Reconnecting..."
+              $currentTunnel = $null
+              if ($previousTunnel -and -not $previousTunnel.Process.HasExited) {
+                $currentTunnel = $previousTunnel
+                $previousTunnel = $null
+                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
+                Show-RdpReady -Tunnel $currentTunnel -Title "RDP ENDPOINT ACTIVE"
+              } else {
+                $newTunnel = $null
+                while (-not $newTunnel) {
+                  $newTunnel = Start-PinggyTunnel -LocalPort 3389
+                  if (-not $newTunnel) { Start-Sleep -Seconds 4 }
+                }
+                $currentTunnel = $newTunnel
+                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
+                $graceUntil = (Get-Date).AddMinutes(4)
+                Show-RdpReady -Tunnel $currentTunnel -Title "NEW RDP ENDPOINT (TUNNEL RECONNECTED)"
+              }
+            } elseif (-not $previousTunnel -and (Get-Date) -ge $nextRefreshCheck) {
+              Write-Host "$((Get-Date).ToString('o')) Refreshing Pinggy tunnel before the 60-minute expiry..."
+              $newTunnel = Start-PinggyTunnel -LocalPort 3389
+              if ($newTunnel) {
+                $previousTunnel = $currentTunnel
+                $currentTunnel = $newTunnel
+                $nextRefreshCheck = $currentTunnel.Started.AddMinutes(56)
+                $graceUntil = $previousTunnel.Started.AddMinutes(63)
+                Show-RdpReady -Tunnel $currentTunnel -Title "NEW RDP ENDPOINT (HOURLY REFRESH - OLD ADDRESS EXPIRES SOON)"
+                Write-Host "Old address $($previousTunnel.Host):$($previousTunnel.Port) stays up until Pinggy expires it (~60 min). Then reconnect using the new address above."
+              } else {
+                Write-Host "Tunnel refresh attempt failed; retrying shortly."
+                $nextRefreshCheck = (Get-Date).AddSeconds(20)
+              }
+            }
+
+            $active = Test-RdpSessionActive
+            if ($active) {
+              if (-not $rdpConnectedOnce) {
+                Write-Host "$((Get-Date).ToString('o')) RDP session connected."
+                $rdpConnectedOnce = $true
+              }
+              $disconnectedSince = $null
+            } elseif ($rdpConnectedOnce) {
+              if (-not $disconnectedSince) {
+                $disconnectedSince = Get-Date
+                Write-Host "$((Get-Date).ToString('o')) RDP session is no longer active; waiting for reconnect or shutdown..."
+              }
+              $timeoutSeconds = 30
+              if ($graceUntil -and (Get-Date) -lt $graceUntil) { $timeoutSeconds = 180 }
+              if (((Get-Date) - $disconnectedSince).TotalSeconds -ge $timeoutSeconds) {
+                Write-Host "$((Get-Date).ToString('o')) RDP session closed; stopping job."
+                break
+              }
+            }
+
+            if (((Get-Date) - $lastLog).TotalSeconds -ge 120) {
+              $lastLog = Get-Date
+              $mins = [int]((Get-Date) - $start).TotalMinutes
+              $state = if ($active) { "active" } elseif ($rdpConnectedOnce) { "disconnected-waiting" } else { "waiting-for-first-login" }
+              Write-Host "$((Get-Date).ToString('o')) RDP alive ${mins}m; state: $state; address: $($currentTunnel.Host):$($currentTunnel.Port); tunnel PID: $($currentTunnel.Process.Id)"
+            }
           }
+
+          Stop-TunnelProcess $currentTunnel
+          Stop-TunnelProcess $previousTunnel
+          if ($keepAwake -and -not $keepAwake.HasExited) {
+            Stop-Process -Id $keepAwake.Id -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "RDP session ended; workflow exiting."
+          exit 0
