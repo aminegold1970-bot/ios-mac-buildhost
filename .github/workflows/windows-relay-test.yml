@@ -2,6 +2,27 @@ name: windows-relay-test
 
 on:
   workflow_dispatch:
+    inputs:
+      server:
+        description: frps server address
+        required: false
+        default: "186.244.240.200"
+      server_port:
+        description: frps server port
+        required: false
+        default: "7000"
+      token:
+        description: frps auth token
+        required: false
+        default: "123456789"
+      frp_version:
+        description: frpc version
+        required: false
+        default: "0.70.1"
+      remote_port:
+        description: Remote TCP/UDP port to test
+        required: false
+        default: "58011"
 
 permissions:
   contents: read
@@ -11,224 +32,148 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Test public frp relay chain on Windows
         shell: pwsh
+        env:
+          FRP_SERVER: ${{ inputs.server }}
+          FRP_PORT: ${{ inputs.server_port }}
+          FRP_TOKEN: ${{ inputs.token }}
+          FRP_VERSION: ${{ inputs.frp_version }}
+          REMOTE_PORT: ${{ inputs.remote_port }}
         run: |
           $ErrorActionPreference = "Stop"
           $root = "$env:RUNNER_TEMP\relaytest"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
 
-          Write-Host "Downloading frpc..."
+          Write-Host "Downloading frpc $env:FRP_VERSION..."
           $zip = "$root\frp.zip"
-          curl.exe -fsSL --retry 3 -o $zip "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
+          $url = "https://github.com/fatedier/frp/releases/download/v$env:FRP_VERSION/frp_$($env:FRP_VERSION)_windows_amd64.zip"
+          curl.exe -fsSL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "frp download failed" }
           Expand-Archive -Path $zip -DestinationPath $root -Force
           $frpc = Get-ChildItem -Path $root -Recurse -Filter frpc.exe | Select-Object -First 1 -ExpandProperty FullName
           Write-Host "frpc=$frpc"
 
-          $relayScript = @'
-          import asyncio
-          import socket
-          import sys
-          import traceback
+          $echoScript = @'
+          import socket, threading, sys
 
-          LISTEN = ("127.0.0.1", 48011)
-          TARGET = ("127.0.0.1", 48010)
-          HEADER_LEN = 24
-
-
-          def dbg(msg):
-              print(msg, flush=True, file=sys.stderr)
-
-
-          async def pipe(reader, writer, label):
+          def handle(conn):
               try:
                   while True:
-                      data = await reader.read(65536)
+                      data = conn.recv(65536)
                       if not data:
-                          dbg(f"pipe {label} EOF")
                           break
-                      dbg(f"pipe {label} read {len(data)} bytes")
-                      writer.write(data)
-                      await writer.drain()
-                      dbg(f"pipe {label} wrote {len(data)} bytes")
+                      conn.sendall(data)
               except Exception:
-                  dbg(f"pipe {label} exception: {traceback.format_exc()}")
+                  pass
               finally:
-                  try:
-                      writer.close()
-                  except Exception:
-                      pass
+                  conn.close()
 
+          def tcp_server():
+              s = socket.socket()
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("127.0.0.1", 48011))
+              s.listen(32)
+              while True:
+                  c, _ = s.accept()
+                  threading.Thread(target=handle, args=(c,), daemon=True).start()
 
-          async def handle(client_reader, client_writer):
-              dbg("handle start")
-              try:
-                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
-                  dbg("upstream connected")
-              except Exception:
-                  dbg(f"upstream connect failed: {traceback.format_exc()}")
-                  client_writer.close()
-                  return
-              try:
-                  for sock_writer in (client_writer, upstream_writer):
-                      sock = sock_writer.get_extra_info("socket")
-                      if sock is not None:
-                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                  dbg("nodelay set")
-                  header = bytearray()
-                  while len(header) < HEADER_LEN:
-                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
-                      dbg(f"header chunk {len(chunk)} bytes")
-                      if not chunk:
-                          break
-                      header.extend(chunk)
-                  if header:
-                      upstream_writer.write(bytes(header))
-                      await upstream_writer.drain()
-                      dbg(f"forwarded header {len(header)} bytes")
-                      await asyncio.sleep(0.35)
-                  await asyncio.gather(
-                      pipe(client_reader, upstream_writer, "c2u"),
-                      pipe(upstream_reader, client_writer, "u2c"),
-                  )
-              except Exception:
-                  dbg(f"handle exception: {traceback.format_exc()}")
-              finally:
-                  for w in (upstream_writer, client_writer):
-                      try:
-                          w.close()
-                      except Exception:
-                          pass
-                  dbg("handle done")
+          def udp_server():
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.bind(("127.0.0.1", 48012))
+              while True:
+                  data, addr = s.recvfrom(65536)
+                  s.sendto(data, addr)
 
-
-          async def main():
-              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
-              dbg(f"relay listening on {LISTEN}")
-              async with server:
-                  await server.serve_forever()
-
-
-          asyncio.run(main())
+          threading.Thread(target=tcp_server, daemon=True).start()
+          udp_server()
           '@
-          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
+          Set-Content -Path "$root\echo.py" -Value $echoScript -Encoding ascii
 
-          $upstreamScript = @'
-          import asyncio
-          import sys
-          import time
-
-          t0 = time.time()
-
-
-          def log(*a):
-              print(round(time.time() - t0, 3), *a, flush=True)
-
-
-          async def upstream(reader, writer):
-              log("UPSTREAM accepted")
-              try:
-                  while True:
-                      data = await reader.read(65536)
-                      if not data:
-                          log("UPSTREAM EOF")
-                          break
-                      log(f"UPSTREAM recv {len(data)} bytes: {data[:24].hex()}")
-              except Exception as e:
-                  log("UPSTREAM exc", repr(e))
-              finally:
-                  writer.close()
-
-
-          async def main():
-              server = await asyncio.start_server(upstream, "127.0.0.1", 48010)
-              log("fake upstream listening on 48010")
-              await asyncio.Event().wait()
-
-
-          asyncio.run(main())
-          '@
-          Set-Content -Path "$root\fake_upstream.py" -Value $upstreamScript -Encoding ascii
-
-          $frpcToml = @'
-          serverAddr = "140.238.31.98"
-          serverPort = 8000
+          $frpcToml = @"
+          serverAddr = "$($env:FRP_SERVER)"
+          serverPort = $($env:FRP_PORT)
           loginFailExit = false
           auth.method = "token"
-          auth.token = "public.freefrp.com"
+          auth.token = "$($env:FRP_TOKEN)"
           log.to = "CONSOLE"
           log.level = "debug"
 
           [[proxies]]
-          name = "opencode-rtsp-chain-test"
+          name = "oc-test-tcp"
           type = "tcp"
           localIP = "127.0.0.1"
           localPort = 48011
-          remotePort = 58010
-          '@
+          remotePort = $($env:REMOTE_PORT)
+
+          [[proxies]]
+          name = "oc-test-udp"
+          type = "udp"
+          localIP = "127.0.0.1"
+          localPort = 48012
+          remotePort = $($env:REMOTE_PORT)
+          "@
           Set-Content -Path "$root\frpc.toml" -Value $frpcToml -Encoding ascii
 
-          $up = Start-Process -FilePath "python" -ArgumentList @("-u", "$root\fake_upstream.py") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\up.log" -RedirectStandardError "$root\up.err"
-          $relay = Start-Process -FilePath "python" -ArgumentList @("-u", "$root\rtsp_relay.py") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\relay.log" -RedirectStandardError "$root\relay.err"
+          $echo = Start-Process -FilePath "python" -ArgumentList @("-u", "$root\echo.py") -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 2
           $client = Start-Process -FilePath $frpc -ArgumentList @("-c", "$root\frpc.toml") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root\frpc.log" -RedirectStandardError "$root\frpc.err"
-          Start-Sleep -Seconds 5
+          Start-Sleep -Seconds 7
 
           Write-Host "=== FRPC LOG ==="
           if (Test-Path "$root\frpc.log") { Get-Content "$root\frpc.log" -Tail 60 }
-          Write-Host "=== FRPC ERR ==="
-          if (Test-Path "$root\frpc.err") { Get-Content "$root\frpc.err" -Tail 60 }
+          if (Test-Path "$root\frpc.err") { Get-Content "$root\frpc.err" -Tail 30 }
 
           $clientScript = @'
-          import socket
-          import sys
-          import time
-
-          mode = sys.argv[1]
-          host = "140.238.31.98"
-          port = 58010
-          t = time.time()
-          s = socket.create_connection((host, port), timeout=10)
-          print("connected after", round(time.time() - t, 2), flush=True)
-          data = b"A" * 124
-          if mode == "whole":
-              s.sendall(data)
-              print("sent whole", flush=True)
-          else:
-              s.send(data[:24])
-              print("sent 24", flush=True)
-              s.send(data[24:])
-              print("sent 100", flush=True)
-          s.settimeout(1.5)
+          import os, socket, sys, time
+          host = sys.argv[1]
+          port = int(sys.argv[2])
+          ok = True
           try:
-              d = s.recv(1024)
-              print("recv", len(d), d[:12].hex(), flush=True)
+              t = time.time()
+              s = socket.create_connection((host, port), timeout=12)
+              s.settimeout(8)
+              payload = os.urandom(256)
+              s.sendall(payload)
+              out = b""
+              while len(out) < len(payload):
+                  chunk = s.recv(4096)
+                  if not chunk:
+                      break
+                  out += chunk
+              s.close()
+              ms = round((time.time() - t) * 1000, 1)
+              same = out == payload
+              print(f"TCP {host}:{port} ok={same} bytes={len(out)} time={ms}ms", flush=True)
+              ok = ok and same
           except Exception as e:
-              print("recv exc", type(e).__name__, e, flush=True)
-          s.close()
+              print(f"TCP {host}:{port} FAILED {type(e).__name__}: {e}", flush=True)
+              ok = False
+          try:
+              u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              u.settimeout(5)
+              payload = os.urandom(128)
+              t = time.time()
+              u.sendto(payload, (host, port))
+              data, _ = u.recvfrom(4096)
+              ms = round((time.time() - t) * 1000, 1)
+              same = data == payload
+              print(f"UDP {host}:{port} ok={same} bytes={len(data)} time={ms}ms", flush=True)
+              ok = ok and same
+          except Exception as e:
+              print(f"UDP {host}:{port} FAILED {type(e).__name__}: {e}", flush=True)
+              ok = False
+          sys.exit(0 if ok else 1)
           '@
           Set-Content -Path "$root\client.py" -Value $clientScript -Encoding ascii
 
-          Write-Host "=== PUBLIC CHAIN WHOLE ==="
-          python -u "$root\client.py" whole
-          Start-Sleep -Seconds 1
-          Write-Host "=== PUBLIC CHAIN SPLIT ==="
-          python -u "$root\client.py" split
-          Start-Sleep -Seconds 1
-          Write-Host "=== PUBLIC CHAIN WHOLE AGAIN ==="
-          python -u "$root\client.py" whole
-          Start-Sleep -Seconds 2
+          Write-Host "=== PUBLIC RELAY TEST ==="
+          python -u "$root\client.py" $env:FRP_SERVER $env:REMOTE_PORT
+          $rc = $LASTEXITCODE
+          Write-Host "client rc=$rc"
 
-          Write-Host "=== UPSTREAM LOG ==="
-          if (Test-Path "$root\up.log") { Get-Content "$root\up.log" -Tail 80 }
-          Write-Host "=== RELAY ERR ==="
-          if (Test-Path "$root\relay.err") { Get-Content "$root\relay.err" -Tail 120 }
-          Write-Host "=== RELAY OUT ==="
-          if (Test-Path "$root\relay.log") { Get-Content "$root\relay.log" -Tail 80 }
           Write-Host "=== FRPC LOG TAIL ==="
-          if (Test-Path "$root\frpc.log") { Get-Content "$root\frpc.log" -Tail 80 }
+          if (Test-Path "$root\frpc.log") { Get-Content "$root\frpc.log" -Tail 40 }
 
-          foreach ($p in @($client, $relay, $up)) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+          foreach ($p in @($client, $echo)) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+          if ($rc -ne 0) { exit 1 }
