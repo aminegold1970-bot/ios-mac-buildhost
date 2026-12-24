@@ -1,1 +1,1 @@
-tcp://toiln-13-105-49-224.run.pinggy-free.link:38635
+tcp://lpjai-13-105-49-151.run.pinggy-free.link:39419
