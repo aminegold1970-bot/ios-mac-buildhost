@@ -1,0 +1,203 @@
+name: windows-relay-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  relay-test:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test relay splitting on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "$env:RUNNER_TEMP\relaytest"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+
+          $relayScript = @'
+          import asyncio
+          import socket
+          import sys
+          import traceback
+
+          LISTEN = ("127.0.0.1", 48011)
+          TARGET = ("127.0.0.1", 48010)
+          HEADER_LEN = 24
+
+
+          def dbg(msg):
+              print(msg, flush=True, file=sys.stderr)
+
+
+          async def pipe(reader, writer, label):
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          dbg(f"pipe {label} EOF")
+                          break
+                      dbg(f"pipe {label} read {len(data)} bytes")
+                      writer.write(data)
+                      await writer.drain()
+                      dbg(f"pipe {label} wrote {len(data)} bytes")
+              except Exception:
+                  dbg(f"pipe {label} exception: {traceback.format_exc()}")
+              finally:
+                  try:
+                      writer.close()
+                  except Exception:
+                      pass
+
+
+          async def handle(client_reader, client_writer):
+              dbg("handle start")
+              try:
+                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
+                  dbg("upstream connected")
+              except Exception:
+                  dbg(f"upstream connect failed: {traceback.format_exc()}")
+                  client_writer.close()
+                  return
+              try:
+                  for sock_writer in (client_writer, upstream_writer):
+                      sock = sock_writer.get_extra_info("socket")
+                      if sock is not None:
+                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                  dbg("nodelay set")
+                  header = bytearray()
+                  while len(header) < HEADER_LEN:
+                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
+                      dbg(f"header chunk {len(chunk)} bytes")
+                      if not chunk:
+                          break
+                      header.extend(chunk)
+                  if header:
+                      upstream_writer.write(bytes(header))
+                      await upstream_writer.drain()
+                      dbg(f"forwarded header {len(header)} bytes")
+                      await asyncio.sleep(0.35)
+                  await asyncio.gather(
+                      pipe(client_reader, upstream_writer, "c2u"),
+                      pipe(upstream_reader, client_writer, "u2c"),
+                  )
+              except Exception:
+                  dbg(f"handle exception: {traceback.format_exc()}")
+              finally:
+                  for w in (upstream_writer, client_writer):
+                      try:
+                          w.close()
+                      except Exception:
+                          pass
+                  dbg("handle done")
+
+
+          async def main():
+              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
+              dbg(f"relay listening on {LISTEN}")
+              async with server:
+                  await server.serve_forever()
+
+
+          asyncio.run(main())
+          '@
+          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
+
+          $testScript = @'
+          import asyncio
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          ROOT = sys.argv[1]
+          got = []
+          t0 = None
+
+
+          def log(*a):
+              print(round(time.time() - t0, 3), *a, flush=True)
+
+
+          async def upstream(reader, writer):
+              log("UPSTREAM accepted")
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          log("UPSTREAM EOF")
+                          break
+                      log(f"UPSTREAM recv {len(data)} bytes: {data[:8].hex()}")
+              except Exception as e:
+                  log("UPSTREAM exc", repr(e))
+              finally:
+                  writer.close()
+
+
+          async def main():
+              global t0
+              server = await asyncio.start_server(upstream, "127.0.0.1", 48010)
+              log("fake upstream listening on 48010")
+              relay = subprocess.Popen(
+                  [sys.executable, "-u", ROOT + r"\rtsp_relay.py"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              await asyncio.sleep(1.0)
+              for mode in ("whole", "two", "whole_again"):
+                  log(f"=== TEST {mode} ===")
+                  reader, writer = await asyncio.open_connection("127.0.0.1", 48011)
+                  log("client connected")
+                  data = b"A" * 124
+                  if mode == "whole" or mode == "whole_again":
+                      writer.write(data)
+                      await writer.drain()
+                      log("client wrote 124 in one call")
+                  else:
+                      writer.write(data[:24])
+                      await writer.drain()
+                      log("client wrote 24")
+                      await asyncio.sleep(0.1)
+                      writer.write(data[24:])
+                      await writer.drain()
+                      log("client wrote 100")
+                  await asyncio.sleep(1.0)
+                  writer.close()
+                  await asyncio.sleep(0.3)
+              relay.terminate()
+              try:
+                  out, err = relay.communicate(timeout=3)
+              except Exception:
+                  relay.kill()
+                  out, err = relay.communicate()
+              log("=== RELAY STDOUT ===")
+              print(out)
+              log("=== RELAY STDERR ===")
+              print(err)
+              server.close()
+
+
+          t0 = time.time()
+          asyncio.run(main())
+          '@
+          Set-Content -Path "$root\test_relay.py" -Value $testScript -Encoding ascii
+
+          Push-Location $root
+          try {
+            python -u "$root\test_relay.py" "$root"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Diagnostics
+        shell: pwsh
+        run: |
+          Write-Host "Python version:"
+          python --version
