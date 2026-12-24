@@ -10,7 +10,7 @@ on:
       password:
         description: Windows RDP password
         required: false
-        default: goddess12
+        default: "Goddess12!"
 
 permissions:
   contents: read
