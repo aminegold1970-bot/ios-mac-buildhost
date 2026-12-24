@@ -99,9 +99,14 @@ jobs:
           ) -join "`n"
           Set-Content -Path (Join-Path $cfgDir 'sunshine.conf') -Value $cfg -Encoding ascii
 
-          $credsOut = & (Join-Path $dir 'sunshine.exe') --creds $env:SUN_USER $env:SUN_PASS 2>&1
-          $credsOut | ForEach-Object { Write-Host $_ }
-          if ($LASTEXITCODE -ne 0) { throw "sunshine --creds failed rc=$LASTEXITCODE" }
+          Push-Location $dir
+          try {
+            $credsOut = & (Join-Path $dir 'sunshine.exe') --creds $env:SUN_USER $env:SUN_PASS 2>&1
+            $credsOut | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw "sunshine --creds failed rc=$LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
           if (-not (Test-Path (Join-Path $cfgDir 'sunshine_state.json'))) {
             throw "sunshine_state.json was not created"
           }
