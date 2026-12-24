@@ -172,30 +172,28 @@ jobs:
           Write-Host "sunshine pid=$($sun.Id) alive=$(-not $sun.HasExited)"
           Write-Host "frpc pid=$($frpc.Id) alive=$(-not $frpc.HasExited)"
 
+          $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
           $localOk = $false
-          for ($i = 0; $i -lt 30; $i++) {
-            $code = (& curl.exe -sk --max-time 3 -o NUL -w "%{http_code}" "https://127.0.0.1:47990/") -join ''
-            if ($code -eq "200") { $localOk = $true; break }
-            Start-Sleep -Seconds 2
-          }
-          Write-Host "local_web_ok=$localOk"
-
           $apiOk = $false
-          if ($localOk) {
-            $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
+          for ($i = 0; $i -lt 30; $i++) {
             $api = (& curl.exe -sk --max-time 5 -u $cred "https://127.0.0.1:47990/api/apps") -join "`n"
-            Write-Host "local_apps=$($api.Substring(0, [Math]::Min(300, $api.Length)))"
-            if ($api -match '"apps"') { $apiOk = $true }
+            if ($api -match '"apps"') {
+              $localOk = $true
+              $apiOk = $true
+              Write-Host "local_apps=$($api.Substring(0, [Math]::Min(240, $api.Length)))"
+              break
+            }
+            Start-Sleep -Seconds 2
           }
           Write-Host "local_api_ok=$apiOk"
 
           $pubOk = $false
           for ($i = 0; $i -lt 10; $i++) {
-            $code = (& curl.exe -sk --max-time 8 -o NUL -w "%{http_code}" "https://140.238.31.98:47990/") -join ''
+            $code = (& curl.exe -sk --max-time 8 -u $cred -o NUL -w "%{http_code}" "https://140.238.31.98:47990/api/apps") -join ''
             if ($code -eq "200") { $pubOk = $true; break }
             Start-Sleep -Seconds 3
           }
-          Write-Host "public_web_ok=$pubOk"
+          Write-Host "public_api_ok=$pubOk"
 
           Write-Host "----- frpc.log -----"
           if (Test-Path "$logs\frpc.log") { Get-Content "$logs\frpc.log" -Tail 60 }
