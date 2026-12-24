@@ -1,0 +1,618 @@
+name: windows-debug
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: Sunshine Web UI username
+        required: false
+        default: sunshine
+      password:
+        description: Sunshine Web UI password
+        required: false
+        default: goddess12
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-debug
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Diagnostics
+        shell: pwsh
+        run: |
+          Write-Host "======================================"
+          Write-Host " WINDOWS MOONLIGHT DIAGNOSTICS"
+          Write-Host "======================================"
+
+          Write-Host "User: $env:USERNAME"
+          Write-Host "Host: $env:COMPUTERNAME"
+          Write-Host "Session: $env:SESSIONNAME"
+          Write-Host "CPUs: $env:NUMBER_OF_PROCESSORS"
+
+          Write-Host "OS:"
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object Caption, Version
+
+          Write-Host "GPU:"
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, DriverVersion,
+              CurrentHorizontalResolution,
+              CurrentVerticalResolution |
+            Format-Table -AutoSize
+
+          try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.Screen]::AllScreens |
+              ForEach-Object {
+                Write-Host "Screen: $($_.DeviceName)"
+                Write-Host "Bounds: $($_.Bounds)"
+              }
+          } catch {
+            Write-Host "Screen query failed: $_"
+          }
+
+          Write-Host "Sessions:"
+          query session
+
+          Write-Host "Public IP:"
+          curl.exe -s --max-time 10 https://api.ipify.org
+
+      - name: Download Sunshine and FRPC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "C:\runner-tools"
+
+          New-Item -ItemType Directory -Force "$root\logs" |
+            Out-Null
+
+          Write-Host "Downloading Sunshine..."
+
+          curl.exe -fsSL --retry 3 --retry-delay 2 `
+            -o "$root\sunshine.zip" `
+            "https://github.com/SunshineStream/Sunshine/releases/download/v2026.1224.162813/Sunshine-Windows-AMD64-lite.zip"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Sunshine download failed."
+          }
+
+          Expand-Archive -Force `
+            "$root\sunshine.zip" `
+            "$root\sunshine-pkg"
+
+          $sun = Get-ChildItem "$root\sunshine-pkg" `
+            -Recurse -Filter sunshine.exe |
+            Select-Object -First 1
+
+          if (-not $sun) {
+            throw "sunshine.exe not found."
+          }
+
+          "SUNSHINE_DIR=$($sun.Directory.FullName)" |
+            Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+          Write-Host "Downloading FRPC..."
+
+          curl.exe -fsSL --retry 3 --retry-delay 2 `
+            -o "$root\frp.zip" `
+            "https://github.com/fatedier/frp/releases/download/v0.68.0/frp_0.68.0_windows_amd64.zip"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "FRP download failed."
+          }
+
+          Expand-Archive -Force `
+            "$root\frp.zip" `
+            "$root\frp-pkg"
+
+          $frpc = Get-ChildItem "$root\frp-pkg" `
+            -Recurse -Filter frpc.exe |
+            Select-Object -First 1
+
+          if (-not $frpc) {
+            throw "frpc.exe not found."
+          }
+
+          "FRPC_EXE=$($frpc.FullName)" |
+            Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+          Write-Host "Sunshine: $($sun.Directory.FullName)"
+          Write-Host "FRPC: $($frpc.FullName)"
+
+      - name: Configure Sunshine and FRPC
+        shell: pwsh
+        env:
+          SUN_USER: ${{ inputs.username }}
+          SUN_PASS: ${{ inputs.password }}
+          FRP_TOKEN: public.freefrp.com
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "C:\runner-tools"
+          $dir = $env:SUNSHINE_DIR
+          $cfgDir = Join-Path $dir "config"
+
+          New-Item -ItemType Directory -Force $cfgDir |
+            Out-Null
+
+          Write-Host "Configuring Sunshine..."
+
+          $cfg = @(
+            'address_family = ipv4',
+            'origin_web_ui_allowed = wan',
+            'encoder = software',
+            'sw_preset = ultrafast',
+            'sw_tune = zerolatency',
+            'hevc_mode = 0',
+            'av1_mode = 0',
+            'min_log_level = debug',
+            'sunshine_name = Windows10-Moonlight',
+            'csrf_allowed_origins = https://140.238.31.98:47990,https://140.238.31.98'
+          ) -join "`n"
+
+          Set-Content `
+            -Path (Join-Path $cfgDir 'sunshine.conf') `
+            -Value $cfg `
+            -Encoding ascii
+
+          Push-Location $dir
+
+          try {
+            $credsOut = & (Join-Path $dir 'sunshine.exe') `
+              --creds $env:SUN_USER $env:SUN_PASS 2>&1
+
+            $credsOut | ForEach-Object {
+              Write-Host $_
+            }
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Sunshine credentials configuration failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          if (-not (Test-Path (Join-Path $cfgDir 'sunshine_state.json'))) {
+            throw "Sunshine state file missing."
+          }
+
+          Write-Host "Configuring Windows Firewall..."
+
+          $tcpPorts = @(47984, 47989, 47990, 48010)
+          $udpPorts = @(47998, 47999, 48000, 48002, 48010)
+
+          Remove-NetFirewallRule `
+            -DisplayName "Moonlight Sunshine TCP" `
+            -ErrorAction SilentlyContinue
+
+          Remove-NetFirewallRule `
+            -DisplayName "Moonlight Sunshine UDP" `
+            -ErrorAction SilentlyContinue
+
+          New-NetFirewallRule `
+            -DisplayName "Moonlight Sunshine TCP" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort $tcpPorts `
+            -Action Allow
+
+          New-NetFirewallRule `
+            -DisplayName "Moonlight Sunshine UDP" `
+            -Direction Inbound `
+            -Protocol UDP `
+            -LocalPort $udpPorts `
+            -Action Allow
+
+          Write-Host "Creating FRPC configuration..."
+
+          $lines = @(
+            'serverAddr = "140.238.31.98"',
+            'serverPort = 8000',
+            'loginFailExit = false',
+            'auth.method = "token"',
+            "auth.token = `"$($env:FRP_TOKEN)`"",
+            'log.to = "C:/runner-tools/logs/frpc.log"',
+            'log.level = "debug"'
+          )
+
+          $proxies = @(
+            @('sunshine-https', 'tcp', 47984, 57984),
+            @('sunshine-http', 'tcp', 47989, 57989),
+            @('sunshine-web', 'tcp', 47990, 57990),
+            @('sunshine-rtsp', 'tcp', 48011, 58010),
+            @('sunshine-diag', 'tcp', 47991, 57991),
+            @('sunshine-video', 'udp', 47998, 57998),
+            @('sunshine-control', 'udp', 47999, 57999),
+            @('sunshine-audio', 'udp', 48000, 58000),
+            @('sunshine-mic', 'udp', 48002, 58002),
+            @('sunshine-rtsp-udp', 'udp', 48010, 58010)
+          )
+
+          foreach ($p in $proxies) {
+            $lines += ''
+            $lines += '[[proxies]]'
+            $lines += "name = `"$($p[0])`""
+            $lines += "type = `"$($p[1])`""
+            $lines += 'localIP = "127.0.0.1"'
+            $lines += "localPort = $($p[2])"
+            $lines += "remotePort = $($p[3])"
+          }
+
+          Set-Content `
+            -Path "$root\frpc.toml" `
+            -Value ($lines -join "`n") `
+            -Encoding ascii
+
+          Write-Host "FRPC configuration created."
+          Write-Host "Configured proxies: $($proxies.Count)"
+
+      - name: Start Sunshine and FRP
+        shell: pwsh
+        env:
+          SUN_USER: ${{ inputs.username }}
+          SUN_PASS: ${{ inputs.password }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "C:\runner-tools"
+          $logs = "$root\logs"
+
+          $sunLog = Join-Path `
+            $env:SUNSHINE_DIR `
+            "config\sunshine.log"
+
+          $sunExe = Join-Path `
+            $env:SUNSHINE_DIR `
+            "sunshine.exe"
+
+          Write-Host "Starting Sunshine..."
+
+          $sun = Start-Process `
+            -FilePath $sunExe `
+            -WorkingDirectory $env:SUNSHINE_DIR `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\sunshine-stdout.log" `
+            -RedirectStandardError "$logs\sunshine-stderr.log"
+
+          Start-Sleep -Seconds 10
+
+          if ($sun.HasExited) {
+            throw "Sunshine exited unexpectedly: $($sun.ExitCode)"
+          }
+
+          Write-Host "Sunshine PID: $($sun.Id)"
+
+          $relayScript = @'
+          import asyncio
+          import socket
+          import time
+          import traceback
+
+          LISTEN = ("127.0.0.1", 48011)
+          TARGET = ("127.0.0.1", 48010)
+          LOG = r"C:\runner-tools\logs\relay.log"
+          HEADER_LEN = 24
+
+
+          def dbg(msg):
+              line = f"{time.time():.3f} {msg}\n"
+              try:
+                  with open(LOG, "a", encoding="utf-8") as f:
+                      f.write(line)
+              except Exception:
+                  pass
+
+
+          async def pipe(reader, writer, label):
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          dbg(f"pipe {label} EOF")
+                          break
+                      dbg(f"pipe {label} read {len(data)} head={data[:8].hex()}")
+                      writer.write(data)
+                      await writer.drain()
+                      dbg(f"pipe {label} wrote {len(data)}")
+              except Exception:
+                  dbg(f"pipe {label} exception: {traceback.format_exc()}")
+              finally:
+                  try:
+                      writer.close()
+                  except Exception:
+                      pass
+
+
+          async def handle(client_reader, client_writer):
+              peername = None
+              try:
+                  peername = client_writer.get_extra_info("peername")
+              except Exception:
+                  pass
+              dbg(f"handle start peer={peername}")
+              try:
+                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
+                  dbg("upstream connected")
+              except Exception:
+                  dbg(f"upstream connect failed: {traceback.format_exc()}")
+                  client_writer.close()
+                  return
+              try:
+                  for sock_writer in (client_writer, upstream_writer):
+                      sock = sock_writer.get_extra_info("socket")
+                      if sock is not None:
+                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                  dbg("nodelay set")
+                  header = bytearray()
+                  while len(header) < HEADER_LEN:
+                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
+                      dbg(f"header chunk {len(chunk)} total={len(header)+len(chunk)}")
+                      if not chunk:
+                          break
+                      header.extend(chunk)
+                  if header:
+                      upstream_writer.write(bytes(header))
+                      await upstream_writer.drain()
+                      dbg(f"forwarded header {len(header)}")
+                      await asyncio.sleep(0.35)
+                  else:
+                      dbg("no header (eof/timeout)")
+                  await asyncio.gather(
+                      pipe(client_reader, upstream_writer, "c2u"),
+                      pipe(upstream_reader, client_writer, "u2c"),
+                  )
+                  dbg("gather done")
+              except Exception:
+                  dbg(f"handle exception: {traceback.format_exc()}")
+              finally:
+                  for w in (upstream_writer, client_writer):
+                      try:
+                          w.close()
+                      except Exception:
+                          pass
+                  dbg("handle done")
+
+
+          async def main():
+              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
+              dbg(f"relay listening on {LISTEN}")
+              async with server:
+                  await server.serve_forever()
+
+
+          asyncio.run(main())
+          '@
+          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
+          $relay = Start-Process `
+            -FilePath "python" `
+            -ArgumentList @("-u", "$root\rtsp_relay.py") `
+            -WorkingDirectory $root `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\relay-stdout.log" `
+            -RedirectStandardError "$logs\relay-stderr.log"
+
+          Start-Sleep -Seconds 2
+
+          if ($relay.HasExited) {
+            Write-Host "relay stderr:"
+            if (Test-Path "$logs\relay-stderr.log") {
+              Get-Content "$logs\relay-stderr.log" -Tail 40
+            }
+            throw "Relay exited unexpectedly: $($relay.ExitCode)"
+          }
+
+          Write-Host "Relay PID: $($relay.Id)"
+
+          $diag = Start-Process `
+            -FilePath "python" `
+            -ArgumentList @("-m", "http.server", "47991", "--bind", "127.0.0.1", "--directory", "$logs") `
+            -WorkingDirectory $logs `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\diag-stdout.log" `
+            -RedirectStandardError "$logs\diag-stderr.log"
+
+          Start-Sleep -Seconds 1
+
+          if ($diag.HasExited) {
+            Write-Host "Diagnostic server exited: $($diag.ExitCode)"
+          } else {
+            Write-Host "Diagnostic HTTP PID: $($diag.Id)"
+          }
+
+          Write-Host "Starting FRPC..."
+
+          $frpc = Start-Process `
+            -FilePath $env:FRPC_EXE `
+            -ArgumentList @("-c", "$root\frpc.toml") `
+            -WorkingDirectory $root `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\frpc-stdout.log" `
+            -RedirectStandardError "$logs\frpc-stderr.log"
+
+          Start-Sleep -Seconds 12
+
+          if ($frpc.HasExited) {
+            throw "FRPC exited unexpectedly: $($frpc.ExitCode)"
+          }
+
+          Write-Host "FRPC PID: $($frpc.Id)"
+
+          Write-Host "======================================"
+          Write-Host "CHECKING LOCAL SUNSHINE API"
+          Write-Host "======================================"
+
+          $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
+          $localOk = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $api = (
+              & curl.exe -sk --max-time 5 `
+                -u $cred `
+                "https://127.0.0.1:47990/api/apps"
+            ) -join "`n"
+
+            if ($api -match '"apps"') {
+              $localOk = $true
+              Write-Host "Local Sunshine API OK."
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $localOk) {
+            Write-Host "Sunshine logs:"
+            if (Test-Path $sunLog) {
+              Get-Content $sunLog -Tail 80
+            }
+
+            throw "Local Sunshine API unavailable."
+          }
+
+          Write-Host "======================================"
+          Write-Host "CHECKING PUBLIC FRP CONNECTION"
+          Write-Host "======================================"
+
+          $pubOk = $false
+
+          for ($i = 0; $i -lt 10; $i++) {
+            $code = (
+              & curl.exe -sk --max-time 8 `
+                -u $cred `
+                -o NUL `
+                -w "%{http_code}" `
+                "https://140.238.31.98:57990/api/apps"
+            ) -join ''
+
+            Write-Host "Public API HTTP: $code"
+
+            if ($code -eq "200") {
+              $pubOk = $true
+              break
+            }
+
+            Start-Sleep -Seconds 3
+          }
+
+          Write-Host "======================================"
+          Write-Host "FRPC LOGS"
+          Write-Host "======================================"
+
+          if (Test-Path "$logs\frpc.log") {
+            Get-Content "$logs\frpc.log" -Tail 100
+          }
+
+          Write-Host "======================================"
+          Write-Host "SUNSHINE LOGS"
+          Write-Host "======================================"
+
+          if (Test-Path $sunLog) {
+            Get-Content $sunLog -Tail 60
+          }
+
+          if (-not $pubOk) {
+            Write-Host "Public API test failed."
+            throw "FRP public connection check failed."
+          }
+
+          Write-Host "======================================"
+          Write-Host "WINDOWS MOONLIGHT HOST READY"
+          Write-Host "======================================"
+
+          Write-Host "Server: 140.238.31.98"
+          Write-Host "Sunshine Web UI: https://140.238.31.98:47990"
+          Write-Host "Username: $env:SUN_USER"
+
+          Write-Host ""
+          Write-Host "Streaming configuration:"
+          Write-Host "Resolution: 1280x720"
+          Write-Host "FPS: 30"
+          Write-Host "Bitrate: 10 Mbps"
+          Write-Host "Codec: H.264"
+
+          Write-Host ""
+          Write-Host "Forwarded ports:"
+          Write-Host "TCP 47984"
+          Write-Host "TCP 47989"
+          Write-Host "TCP 47990"
+          Write-Host "TCP 48010"
+          Write-Host "UDP 47998"
+          Write-Host "UDP 47999"
+          Write-Host "UDP 48000"
+          Write-Host "UDP 48002"
+          Write-Host "UDP 48010"
+
+          Write-Host ""
+          Write-Host "Keep this GitHub Actions job running."
+
+          Write-Host "======================================"
+
+          $start = Get-Date
+          $tick = 0
+
+          while ($true) {
+
+            Start-Sleep -Seconds 30
+            $tick++
+
+            if ($sun.HasExited) {
+              Write-Host "Sunshine exited: $($sun.ExitCode)"
+
+              if (Test-Path $sunLog) {
+                Get-Content $sunLog -Tail 80
+              }
+
+              exit 1
+            }
+
+            if ($relay.HasExited) {
+              Write-Host "Relay exited: $($relay.ExitCode)"
+
+              if (Test-Path "$logs\relay-stderr.log") {
+                Get-Content "$logs\relay-stderr.log" -Tail 80
+              }
+
+              exit 1
+            }
+
+            if ($frpc.HasExited) {
+              Write-Host "FRPC exited: $($frpc.ExitCode)"
+
+              if (Test-Path "$logs\frpc.log") {
+                Get-Content "$logs\frpc.log" -Tail 80
+              }
+
+              exit 1
+            }
+
+            if ($diag.HasExited) {
+              Write-Host "Diagnostic HTTP server exited: $($diag.ExitCode)"
+              exit 1
+            }
+
+            if (($tick % 4) -eq 0) {
+              $mins = [int]((Get-Date) - $start).TotalMinutes
+
+              Write-Host "$((Get-Date).ToString('o')) alive ${mins}m"
+              Write-Host "Sunshine PID: $($sun.Id)"
+              Write-Host "Relay PID: $($relay.Id)"
+              Write-Host "FRPC PID: $($frpc.Id)"
+            }
+          }
