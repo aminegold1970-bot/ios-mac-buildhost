@@ -100,6 +100,35 @@ jobs:
             throw "sunshine.exe not found."
           }
 
+          Write-Host "Disabling encrypted RTSP in Sunshine for relay compatibility..."
+
+          $sunExe = $sun.FullName
+          $patchOffset = 0x7160D
+          $expected = [byte[]](0x0F, 0x8E, 0xCA, 0x00, 0x00, 0x00)
+          $replacement = [byte[]](0xE9, 0xCB, 0x00, 0x00, 0x00, 0x90)
+          $sunBytes = [System.IO.File]::ReadAllBytes($sunExe)
+
+          for ($i = 0; $i -lt $expected.Length; $i++) {
+            if ($sunBytes[$patchOffset + $i] -ne $expected[$i]) {
+              throw "Unexpected Sunshine binary at patch offset 0x$($patchOffset.ToString('X'))."
+            }
+          }
+
+          for ($i = 0; $i -lt $replacement.Length; $i++) {
+            $sunBytes[$patchOffset + $i] = $replacement[$i]
+          }
+
+          [System.IO.File]::WriteAllBytes($sunExe, $sunBytes)
+
+          if (
+            $sunBytes[$patchOffset] -ne 0xE9 -or
+            $sunBytes[$patchOffset + 1] -ne 0xCB
+          ) {
+            throw "Sunshine RTSP patch verification failed."
+          }
+
+          Write-Host "Sunshine will advertise rtsp:// instead of rtspenc://."
+
           "SUNSHINE_DIR=$($sun.Directory.FullName)" |
             Out-File -Append -Encoding ascii $env:GITHUB_ENV
 
@@ -134,11 +163,16 @@ jobs:
       - name: Configure Sunshine and FRPC
         shell: pwsh
         env:
-          SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ inputs.password }}
           FRP_TOKEN: public.freefrp.com
         run: |
           $ErrorActionPreference = "Stop"
+
+          $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $sunUser = $event.inputs.username
+          $sunPass = $event.inputs.password
+          if ([string]::IsNullOrWhiteSpace($sunUser)) { $sunUser = "sunshine" }
+          if ([string]::IsNullOrWhiteSpace($sunPass)) { throw "Sunshine password input is empty." }
+          Write-Output "::add-mask::$sunPass"
 
           $root = "C:\runner-tools"
           $dir = $env:SUNSHINE_DIR
@@ -170,12 +204,8 @@ jobs:
           Push-Location $dir
 
           try {
-            $credsOut = & (Join-Path $dir 'sunshine.exe') `
-              --creds $env:SUN_USER $env:SUN_PASS 2>&1
-
-            $credsOut | ForEach-Object {
-              Write-Host $_
-            }
+            $null = & (Join-Path $dir 'sunshine.exe') `
+              --creds $sunUser $sunPass 2>&1
 
             if ($LASTEXITCODE -ne 0) {
               throw "Sunshine credentials configuration failed."
@@ -184,6 +214,8 @@ jobs:
           finally {
             Pop-Location
           }
+
+          Write-Host "Sunshine credentials configured."
 
           if (-not (Test-Path (Join-Path $cfgDir 'sunshine_state.json'))) {
             throw "Sunshine state file missing."
@@ -232,7 +264,7 @@ jobs:
             @('sunshine-https', 'tcp', 47984, 47984),
             @('sunshine-http', 'tcp', 47989, 47989),
             @('sunshine-web', 'tcp', 47990, 47990),
-            @('sunshine-rtsp', 'tcp', 48011, 48010),
+            @('sunshine-rtsp', 'tcp', 48010, 48010),
             @('sunshine-video', 'udp', 47998, 47998),
             @('sunshine-control', 'udp', 47999, 47999),
             @('sunshine-audio', 'udp', 48000, 48000),
@@ -260,11 +292,15 @@ jobs:
 
       - name: Start Sunshine and FRP
         shell: pwsh
-        env:
-          SUN_USER: ${{ inputs.username }}
-          SUN_PASS: ${{ inputs.password }}
         run: |
           $ErrorActionPreference = "Stop"
+
+          $event = Get-Content -Raw $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $sunUser = $event.inputs.username
+          $sunPass = $event.inputs.password
+          if ([string]::IsNullOrWhiteSpace($sunUser)) { $sunUser = "sunshine" }
+          if ([string]::IsNullOrWhiteSpace($sunPass)) { throw "Sunshine password input is empty." }
+          Write-Output "::add-mask::$sunPass"
 
           $root = "C:\runner-tools"
           $logs = "$root\logs"
@@ -295,97 +331,6 @@ jobs:
 
           Write-Host "Sunshine PID: $($sun.Id)"
 
-          $relayScript = @'
-          import asyncio
-          import socket
-
-          LISTEN = ("127.0.0.1", 48011)
-          TARGET = ("127.0.0.1", 48010)
-          HEADER_LEN = 24
-
-
-          async def pipe(reader, writer):
-              try:
-                  while True:
-                      data = await reader.read(65536)
-                      if not data:
-                          break
-                      writer.write(data)
-                      await writer.drain()
-              except Exception:
-                  pass
-              finally:
-                  try:
-                      writer.close()
-                  except Exception:
-                      pass
-
-
-          async def handle(client_reader, client_writer):
-              try:
-                  upstream_reader, upstream_writer = await asyncio.open_connection(*TARGET)
-              except Exception:
-                  client_writer.close()
-                  return
-              try:
-                  for sock_writer in (client_writer, upstream_writer):
-                      sock = sock_writer.get_extra_info("socket")
-                      if sock is not None:
-                          sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                  header = bytearray()
-                  while len(header) < HEADER_LEN:
-                      chunk = await asyncio.wait_for(client_reader.read(HEADER_LEN - len(header)), timeout=15)
-                      if not chunk:
-                          break
-                      header.extend(chunk)
-                  if header:
-                      upstream_writer.write(bytes(header))
-                      await upstream_writer.drain()
-                      await asyncio.sleep(0.35)
-                  await asyncio.gather(
-                      pipe(client_reader, upstream_writer),
-                      pipe(upstream_reader, client_writer),
-                  )
-              except Exception:
-                  pass
-              finally:
-                  for w in (upstream_writer, client_writer):
-                      try:
-                          w.close()
-                      except Exception:
-                          pass
-
-
-          async def main():
-              server = await asyncio.start_server(handle, LISTEN[0], LISTEN[1], backlog=128)
-              async with server:
-                  await server.serve_forever()
-
-
-          asyncio.run(main())
-          '@
-          Set-Content -Path "$root\rtsp_relay.py" -Value $relayScript -Encoding ascii
-          $relay = Start-Process `
-            -FilePath "python" `
-            -ArgumentList @("-u", "$root\rtsp_relay.py") `
-            -WorkingDirectory $root `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput "$logs\relay-stdout.log" `
-            -RedirectStandardError "$logs\relay-stderr.log"
-
-          Start-Sleep -Seconds 2
-
-          if ($relay.HasExited) {
-            Write-Host "relay stderr:"
-            if (Test-Path "$logs\relay-stderr.log") {
-              Get-Content "$logs\relay-stderr.log" -Tail 40
-            }
-            throw "Relay exited unexpectedly: $($relay.ExitCode)"
-          }
-
-          Write-Host "Relay PID: $($relay.Id)"
-
           Write-Host "Starting FRPC..."
 
           $frpc = Start-Process `
@@ -409,7 +354,7 @@ jobs:
           Write-Host "CHECKING LOCAL SUNSHINE API"
           Write-Host "======================================"
 
-          $cred = "$($env:SUN_USER):$($env:SUN_PASS)"
+          $cred = "$($sunUser):$($sunPass)"
           $localOk = $false
 
           for ($i = 0; $i -lt 30; $i++) {
@@ -489,7 +434,7 @@ jobs:
 
           Write-Host "Server: 140.238.31.98"
           Write-Host "Sunshine Web UI: https://140.238.31.98:47990"
-          Write-Host "Username: $env:SUN_USER"
+          Write-Host "Username: $sunUser"
 
           Write-Host ""
           Write-Host "Streaming configuration:"
@@ -533,16 +478,6 @@ jobs:
               exit 1
             }
 
-            if ($relay.HasExited) {
-              Write-Host "Relay exited: $($relay.ExitCode)"
-
-              if (Test-Path "$logs\relay-stderr.log") {
-                Get-Content "$logs\relay-stderr.log" -Tail 80
-              }
-
-              exit 1
-            }
-
             if ($frpc.HasExited) {
               Write-Host "FRPC exited: $($frpc.ExitCode)"
 
@@ -558,7 +493,6 @@ jobs:
 
               Write-Host "$((Get-Date).ToString('o')) alive ${mins}m"
               Write-Host "Sunshine PID: $($sun.Id)"
-              Write-Host "Relay PID: $($relay.Id)"
               Write-Host "FRPC PID: $($frpc.Id)"
             }
           }
