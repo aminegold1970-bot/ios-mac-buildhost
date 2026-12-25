@@ -66,6 +66,8 @@ def main():
                     copy_small(p, out / p.name)
         if (work / "Sources").is_dir():
             shutil.copytree(work / "Sources", out / "Sources")
+        if (work / "downloads").is_dir():
+            shutil.copytree(work / "downloads", out / "downloads")
         kit_native = Path(args.kit_native)
         if args.kit_native and (kit_native / "Sources").is_dir():
             r = subprocess.run(

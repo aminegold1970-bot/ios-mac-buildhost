@@ -14,10 +14,13 @@ import os
 import re
 import shutil
 import sqlite3
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import checkpoint as ckpt
 
 AGENTS = {
     1: dict(dir="a03", prompt="agent1.md", task="U13_round_end_growth_result.md",
@@ -189,6 +192,12 @@ def stage_workspace(num, message, kit):
   `set-progress.sh`; do NOT create GitHub repos / push remotes / upload anything; do NOT write
   secrets or tokens to files.
 - Save/update `{info['report']}` early and often so work survives interruptions.
+- Checkpointing: the runner automatically saves changed/new workspace files, `~/Downloads`,
+  and session state to the GitHub release tag `agent-state` every ~2 minutes. If this runner
+  dies, the next run for this agent restores the latest state automatically and continues.
+- Put every file you download or fetch (tarballs, scripts, assets, build artifacts you want
+  kept) inside `downloads/` in this workspace, so it is checkpointed and included in the final
+  artifact. Do not rely on `/tmp` or paths outside the workspace for anything you need later.
 - Finish with a concise summary message.
 """
     (work / "REQUEST.md").write_text(request)
@@ -216,7 +225,25 @@ def cmd_prepare(args):
               "Say e.g. 'you agent 7 do task' (or agent 1..7) in the dispatch message,\n"
               "or fill the 'agent' input with a number 1-7.", file=sys.stderr)
         return 2
-    return stage_workspace(num, message, kit)
+    rc = stage_workspace(num, message, kit)
+    if rc != 0:
+        return rc
+    info = AGENTS[num]
+    gd = Path(os.environ.get("DG_GD_ROOT", "/Users/runner/gd"))
+    work = gd / "agents" / info["dir"]
+    # Baseline must reflect the pristine staged workspace, before restore.
+    try:
+        ckpt.prepare_baseline(work, info["dir"])
+        res = ckpt.restore_latest_quiet(work, info["dir"])
+    except Exception as e:
+        log(f"WARN: checkpoint setup/restore failed: {e}")
+        res = {"restored": False, "reason": str(e)}
+    write_outputs({
+        "restored": "1" if res.get("restored") else "0",
+        "restored_from": res.get("from", ""),
+    })
+    log(f"checkpoint restore: {res}")
+    return 0
 
 
 def latest_sid(db_path, directory, title):
@@ -261,106 +288,170 @@ def cmd_run(args):
     except ValueError:
         per_attempt, heartbeat_s = 2700, 30
 
+    resumed = os.environ.get("DG_RESUMED", "") == "1"
+    unit = os.environ.get("AGENT_UNIT", "")
+    resume_msg = (
+        "Your previous run was interrupted before finishing. Your workspace, downloaded files "
+        "and session were restored from the latest checkpoint. Continue your assigned task from "
+        "TASK.md and REQUEST.md exactly where you stopped: inspect existing files/reports, do "
+        "not redo completed work, finish the remaining work, and write/update the required "
+        f"report {report}. Do not edit task-progress files and do not touch files outside the "
+        "workspace.")
+    checkpointer = ckpt.make_checkpointer(work, work.name, unit)
+    if checkpointer:
+        checkpointer.start()
+
     env = os.environ.copy()
     for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+        env.pop(k, None)
+    # Never expose the checkpoint/upload token to the agent process itself.
+    for k in ("DG_CHECKPOINT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         env.pop(k, None)
 
     log_path = work / "agent.log"
     db_path = os.path.expanduser("~/.local/share/opencode/opencode.db")
+    initial_sid = latest_sid(db_path, str(work), title) if resumed else ""
+    if resumed:
+        log(f"RESUME mode: restored checkpoint, previous session={initial_sid or 'none'}")
     status = "ERROR"
     last_model = models[0]
     attempts = 0
     start_all = time.time()
     last_rc = -1
+    current_proc = {"p": None}
+    sig_state = {"handled": False}
 
-    with open(log_path, "ab", buffering=0) as logf:
-        for idx, model in enumerate(models):
-            attempts = idx + 1
-            last_model = model
-            sid = latest_sid(db_path, str(work), title) if idx > 0 else ""
-            if idx == 0 or not sid:
-                prompt = request
-            else:
-                prompt = continue_msg
-            cmd = [opencode, "run", "--standalone", "--auto", "--thinking",
-                   "--title", title, "-m", f"opencode/{model}"]
-            if idx > 0 and sid:
-                cmd += ["--session", sid]
-            cmd.append(prompt)
-
-            logf.write((f"\n\n===== [{time.strftime('%Y-%m-%d %H:%M:%S')}] attempt {idx + 1} "
-                        f"model=opencode/{model} sid={sid or 'new'} =====\n").encode())
-            log(f"attempt {idx + 1}/{len(models)} model=opencode/{model} cwd={work}")
-            offset = log_path.stat().st_size
-            t0 = time.time()
-            timed_out = False
+    def _on_signal(signum, frame):
+        if sig_state["handled"]:
+            return
+        sig_state["handled"] = True
+        log(f"received signal {signum}; saving final checkpoint before exit")
+        try:
+            (work / "agent.status").write_text(
+                f"INTERRUPTED signal={signum} model={last_model} attempts={attempts}\n")
+        except Exception:
+            pass
+        try:
+            if checkpointer:
+                checkpointer.stop(final=True)
+        except Exception as e:
+            log(f"signal checkpoint failed: {e}")
+        p = current_proc.get("p")
+        if p is not None:
             try:
-                p = subprocess.Popen(cmd, cwd=str(work), env=env, stdin=subprocess.DEVNULL,
-                                     stdout=logf, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
-            except Exception as e:
-                log(f"failed to start opencode: {e}")
-                last_rc = 125
-                status = "ERROR"
-                break
-            while p.poll() is None:
-                elapsed = time.time() - t0
-                if elapsed > per_attempt:
-                    timed_out = True
-                    try:
-                        os.killpg(p.pid, 9)
-                    except Exception:
-                        pass
-                    try:
-                        p.wait(timeout=10)
-                    except Exception:
-                        pass
-                    break
-                time.sleep(min(heartbeat_s, max(1, per_attempt - elapsed)))
-                tail = ""
-                try:
-                    with open(log_path, "rb") as rf:
-                        rf.seek(0, 2)
-                        size = rf.tell()
-                        rf.seek(max(offset, size - 600))
-                        lines = [ln.strip() for ln in rf.read().decode("utf-8", "ignore").splitlines() if ln.strip()]
-                        tail = lines[-1][:180] if lines else ""
-                except Exception:
-                    pass
-                log(f"[heartbeat] model={model} elapsed={int(time.time() - t0)}s "
-                    f"log_bytes={log_path.stat().st_size} last={tail}")
-            rc = p.poll() if p.poll() is not None else -9
-            if timed_out:
-                rc = 124
-            last_rc = rc
-            chunk = ""
-            try:
-                with open(log_path, "rb") as rf:
-                    rf.seek(offset)
-                    chunk = rf.read().decode("utf-8", "ignore")
+                os.killpg(p.pid, 9)
             except Exception:
                 pass
-            low = chunk.lower()
-            if "free usage limit" in low or "usage limit reached" in low:
-                status = "LIMIT"
-            elif timed_out:
-                status = "TIMEOUT"
-            elif rc == 0:
-                status = "DONE"
-            else:
-                status = "ERROR"
-            dur = int(time.time() - t0)
-            log(f"attempt {idx + 1} result: {status} rc={rc} dur={dur}s")
-            if status == "DONE":
-                break
-            if idx + 1 < len(models):
-                log(f"switching to next free model ({models[idx + 1]})")
+        os._exit(128 + signum)
 
-    final = (f"{status} model={last_model} attempts={attempts} rc={last_rc} "
-             f"dur={int(time.time() - start_all)}s")
-    (work / "agent.status").write_text(final + "\n")
-    log("FINAL " + final)
-    write_outputs({"status": status, "model": last_model, "attempts": attempts})
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+
+    try:
+        with open(log_path, "ab", buffering=0) as logf:
+            for idx, model in enumerate(models):
+                attempts = idx + 1
+                last_model = model
+                if idx == 0:
+                    if initial_sid:
+                        sid = initial_sid
+                        prompt = resume_msg
+                    elif resumed:
+                        sid = ""
+                        prompt = resume_msg
+                    else:
+                        sid = ""
+                        prompt = request
+                else:
+                    sid = latest_sid(db_path, str(work), title) or initial_sid
+                    prompt = continue_msg
+                cmd = [opencode, "run", "--standalone", "--auto", "--thinking",
+                       "--title", title, "-m", f"opencode/{model}"]
+                if sid:
+                    cmd += ["--session", sid]
+                cmd.append(prompt)
+
+                logf.write((f"\n\n===== [{time.strftime('%Y-%m-%d %H:%M:%S')}] attempt {idx + 1} "
+                            f"model=opencode/{model} sid={sid or 'new'} =====\n").encode())
+                log(f"attempt {idx + 1}/{len(models)} model=opencode/{model} cwd={work}")
+                offset = log_path.stat().st_size
+                t0 = time.time()
+                timed_out = False
+                try:
+                    p = subprocess.Popen(cmd, cwd=str(work), env=env, stdin=subprocess.DEVNULL,
+                                         stdout=logf, stderr=subprocess.STDOUT,
+                                         start_new_session=True)
+                    current_proc["p"] = p
+                except Exception as e:
+                    log(f"failed to start opencode: {e}")
+                    last_rc = 125
+                    status = "ERROR"
+                    break
+                while p.poll() is None:
+                    elapsed = time.time() - t0
+                    if elapsed > per_attempt:
+                        timed_out = True
+                        try:
+                            os.killpg(p.pid, 9)
+                        except Exception:
+                            pass
+                        try:
+                            p.wait(timeout=10)
+                        except Exception:
+                            pass
+                        break
+                    time.sleep(min(heartbeat_s, max(1, per_attempt - elapsed)))
+                    tail = ""
+                    try:
+                        with open(log_path, "rb") as rf:
+                            rf.seek(0, 2)
+                            size = rf.tell()
+                            rf.seek(max(offset, size - 600))
+                            lines = [ln.strip() for ln in rf.read().decode("utf-8", "ignore").splitlines() if ln.strip()]
+                            tail = lines[-1][:180] if lines else ""
+                    except Exception:
+                        pass
+                    log(f"[heartbeat] model={model} elapsed={int(time.time() - t0)}s "
+                        f"log_bytes={log_path.stat().st_size} last={tail}")
+                current_proc["p"] = None
+                rc = p.poll() if p.poll() is not None else -9
+                if timed_out:
+                    rc = 124
+                last_rc = rc
+                chunk = ""
+                try:
+                    with open(log_path, "rb") as rf:
+                        rf.seek(offset)
+                        chunk = rf.read().decode("utf-8", "ignore")
+                except Exception:
+                    pass
+                low = chunk.lower()
+                if "free usage limit" in low or "usage limit reached" in low:
+                    status = "LIMIT"
+                elif timed_out:
+                    status = "TIMEOUT"
+                elif rc == 0:
+                    status = "DONE"
+                else:
+                    status = "ERROR"
+                dur = int(time.time() - t0)
+                log(f"attempt {idx + 1} result: {status} rc={rc} dur={dur}s")
+                if status == "DONE":
+                    break
+                if idx + 1 < len(models):
+                    log(f"switching to next free model ({models[idx + 1]})")
+
+        final = (f"{status} model={last_model} attempts={attempts} rc={last_rc} "
+                 f"dur={int(time.time() - start_all)}s")
+        (work / "agent.status").write_text(final + "\n")
+        log("FINAL " + final)
+        write_outputs({"status": status, "model": last_model, "attempts": attempts})
+    finally:
+        if checkpointer:
+            checkpointer.stop(final=True)
     return 0
 
 
