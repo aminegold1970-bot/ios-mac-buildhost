@@ -1,0 +1,193 @@
+name: agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "What to tell the agent (example: you agent 7 do task)"
+        required: true
+        default: "you agent 7 do task"
+        type: string
+      agent:
+        description: "Optional agent number 1-7 (overrides the number in message)"
+        required: false
+        default: ""
+        type: string
+      model:
+        description: "OpenCode model id (optional; free fallback models are tried automatically)"
+        required: false
+        default: "deepseek-v4.1-flash-free"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install OpenCode CLI, REA (opencode) and skills
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          npm install -g @opencode/cli@latest
+          command -v opencode
+          opencode --version
+
+          echo "=== REA setup (opencode selected) ==="
+          npx -y rea-agents@latest setup --yes --client opencode --skill-client opencode 2>&1 | tee "$RUNNER_TEMP/rea-setup.log"
+          python3 agent-kit/normalize_rea_config.py
+
+          mkdir -p "$HOME/.config/opencode/skills"
+          cp -R agent-kit/skills/. "$HOME/.config/opencode/skills/"
+          if [ -d "$HOME/.agents/skills/reverse-engineer-anything" ]; then
+            rm -rf "$HOME/.config/opencode/skills/reverse-engineer-anything"
+            cp -R "$HOME/.agents/skills/reverse-engineer-anything" "$HOME/.config/opencode/skills/"
+          fi
+
+          echo "=== Installed skills ==="
+          find "$HOME/.config/opencode/skills" -maxdepth 2 -name SKILL.md | sort
+          echo "=== OpenCode config ==="
+          cat "$HOME/.config/opencode/opencode.json"
+          echo "=== REA setup status ==="
+          grep -E "^(status:|clients:|  opencode:|    status:|doctor:|  healthy:)" "$RUNNER_TEMP/rea-setup.log" | head -20 || true
+          echo "=== MCP list ==="
+          python3 - <<'PY' || true
+          import subprocess
+          try:
+              p = subprocess.run(["opencode", "mcp", "list"], capture_output=True, text=True, timeout=45)
+              print((p.stdout or "") + (p.stderr or ""))
+          except Exception as e:
+              print("mcp list check skipped:", e)
+          PY
+
+      - name: Restore build snapshot
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /Users/runner/gd/native2
+          python3 - <<'PY'
+          import json, os, subprocess, sys, urllib.request
+          repo = os.environ["GH_REPO"]; tok = os.environ["GH_TOKEN"]
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/%s/releases/tags/buildcache" % repo,
+                  headers={"Authorization": "Bearer " + tok,
+                           "Accept": "application/vnd.github+json",
+                           "User-Agent": "agent-workflow"})
+              rel = json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+          except Exception as e:
+              print("WARN: no buildcache snapshot:", e); sys.exit(0)
+          url = None
+          for a in rel.get("assets", []):
+              if a.get("name") == "native2.tgz":
+                  url = a.get("url")
+          if not url:
+              print("WARN: no native2.tgz asset"); sys.exit(0)
+          r = subprocess.run(["curl", "-fsSL", "--retry", "3",
+                              "-H", "Authorization: Bearer " + tok,
+                              "-H", "Accept: application/octet-stream",
+                              "-o", "/tmp/native2.tgz", url])
+          if r.returncode != 0:
+              print("WARN: native2 download failed rc=%s" % r.returncode); sys.exit(0)
+          print("downloaded native2.tgz:", os.path.getsize("/tmp/native2.tgz"), "bytes")
+          r = subprocess.run(["tar", "xzf", "/tmp/native2.tgz", "-C", "/Users/runner/gd/native2"])
+          print("extract rc", r.returncode)
+          PY
+          echo "native2 entries: $(ls -A /Users/runner/gd/native2 2>/dev/null | tr '\n' ' ')"
+
+      - name: Prepare agent workspace
+        id: prep
+        shell: bash
+        env:
+          INPUT_MESSAGE: ${{ inputs.message }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          DG_GD_ROOT: /Users/runner/gd
+        run: |
+          set -euo pipefail
+          python3 agent-kit/action_runner.py prepare
+
+      - name: Run OpenCode agent
+        shell: bash
+        env:
+          AGENT_DIR: ${{ steps.prep.outputs.agent_dir }}
+          AGENT_TITLE: ${{ steps.prep.outputs.agent_title }}
+          AGENT_REPORT: ${{ steps.prep.outputs.agent_report }}
+          INPUT_MODEL: ${{ inputs.model }}
+          DG_AGENT_ATTEMPT_TIMEOUT: "2100"
+          DG_AGENT_HEARTBEAT: "30"
+        run: |
+          set -euo pipefail
+          MODEL="${INPUT_MODEL:-deepseek-v4.1-flash-free}"
+          echo "Agent: $AGENT_TITLE"
+          echo "Workspace: $AGENT_DIR"
+          python3 agent-kit/action_runner.py run \
+            --workspace "$AGENT_DIR" \
+            --title "$AGENT_TITLE" \
+            --report "$AGENT_REPORT" \
+            --model "$MODEL"
+
+      - name: Collect results and summary
+        if: always()
+        shell: bash
+        env:
+          AGENT_DIR: ${{ steps.prep.outputs.agent_dir }}
+          AGENT_TITLE: ${{ steps.prep.outputs.agent_title }}
+          AGENT_REPORT: ${{ steps.prep.outputs.agent_report }}
+          INPUT_MESSAGE: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+          python3 agent-kit/collect_result.py \
+            --workspace "$AGENT_DIR" \
+            --report "$AGENT_REPORT" \
+            --out "$RUNNER_TEMP/agent-result" \
+            --title "${AGENT_TITLE:-Agent run}" \
+            --message "$INPUT_MESSAGE" \
+            --kit-native agent-kit/native
+
+      - name: Upload agent result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ steps.prep.outputs.agent_n || 'unknown' }}-run-${{ github.run_number }}
+          path: ${{ runner.temp }}/agent-result
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Check agent result
+        if: always()
+        shell: bash
+        env:
+          AGENT_DIR: ${{ steps.prep.outputs.agent_dir }}
+          AGENT_REPORT: ${{ steps.prep.outputs.agent_report }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AGENT_DIR:-}" ] || [ ! -d "$AGENT_DIR" ]; then
+            echo "::error::Agent workspace was not prepared."
+            exit 1
+          fi
+          STATUS="$(cat "$AGENT_DIR/agent.status" 2>/dev/null || echo MISSING)"
+          echo "agent.status: $STATUS"
+          if [ ! -f "$AGENT_DIR/$AGENT_REPORT" ]; then
+            echo "::error::Required report missing: $AGENT_REPORT"
+            exit 1
+          fi
+          echo "report present: $AGENT_REPORT ($(wc -c < "$AGENT_DIR/$AGENT_REPORT" | tr -d ' ') bytes)"
+          case "$STATUS" in
+            DONE*) echo "Agent completed: $STATUS" ;;
+            *) echo "::error::Agent did not finish successfully: $STATUS"; exit 1 ;;
+          esac
